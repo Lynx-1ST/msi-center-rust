@@ -1,0 +1,15 @@
+/target
+/apps/msi-ui/src-tauri/target
+/apps/msi-ui/src-tauri/bin
+/apps/msi-ui/dist
+node_modules
+/.re_work
+/.tmp
+/ghidra_tmp
+/rea-ghidra-*
+/.agents
+/skills-lock.json
+/.cargo
+/data
+*.pdb
+*.log

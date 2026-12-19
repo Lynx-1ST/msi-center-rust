@@ -1,0 +1,404 @@
+//! Mystic Light RGB state, style mappings, profile persistence, and multi-device apply.
+
+use std::str::FromStr;
+
+use msi_hal::{
+    HalError, HalResult,
+    gpu_nvidia::{GpuRgbStyle, apply_gpu_rgb_nv5000},
+    rgb_dram_smbus::{DramRgbMode, apply_dram_rgb},
+    rgb_mb_hid::{MbLightingMode, apply_mb_all_zones, set_mb_global_led},
+};
+use serde::{Deserialize, Serialize};
+
+/// Number of Mystic Light profiles stored in [`MysticLightConfig`].
+pub const MYSTIC_PROFILE_COUNT: usize = 3;
+
+/// Number of favorite RGB presets stored in [`MysticLightConfig`].
+pub const FAVORITE_COLOR_COUNT: usize = 8;
+
+/// Unified Mystic Light animation style across Motherboard, GPU, and DRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum LedStyle {
+    Off,
+    #[default]
+    Steady,
+    Breathing,
+    Flashing,
+    DoubleFlashing,
+    Flowing,
+    Rainbow,
+    RainbowWave,
+    Meteor,
+    Lightning,
+    Marquee,
+}
+
+impl LedStyle {
+    /// Converts this unified style to the Motherboard HID lighting mode.
+    pub const fn to_mb_mode(self) -> MbLightingMode {
+        match self {
+            Self::Off => MbLightingMode::Off,
+            Self::Steady => MbLightingMode::Steady,
+            Self::Breathing => MbLightingMode::Breathing,
+            Self::Flashing => MbLightingMode::Flashing,
+            Self::DoubleFlashing => MbLightingMode::DoubleFlashing,
+            Self::Flowing => MbLightingMode::RainbowWave,
+            Self::Rainbow => MbLightingMode::Rainbow,
+            Self::RainbowWave => MbLightingMode::RainbowWave,
+            Self::Meteor => MbLightingMode::Meteor,
+            Self::Lightning => MbLightingMode::Lightning,
+            Self::Marquee => MbLightingMode::JRainbow,
+        }
+    }
+
+    /// Converts this unified style to the NVIDIA GPU NV5000 I2C style.
+    pub const fn to_gpu_style(self) -> GpuRgbStyle {
+        match self {
+            Self::Off => GpuRgbStyle::Off,
+            Self::Steady => GpuRgbStyle::Steady,
+            Self::Breathing => GpuRgbStyle::Breath,
+            Self::Flashing => GpuRgbStyle::Flashing,
+            Self::DoubleFlashing => GpuRgbStyle::DoubleFlashing,
+            Self::Flowing => GpuRgbStyle::Flowing,
+            Self::Rainbow => GpuRgbStyle::ColorCycle,
+            Self::RainbowWave => GpuRgbStyle::FlowingRgb,
+            Self::Meteor => GpuRgbStyle::Meteor,
+            Self::Lightning => GpuRgbStyle::Lightning,
+            Self::Marquee => GpuRgbStyle::Marquee,
+        }
+    }
+
+    /// Converts this unified style to the ENE DDR5 DRAM SMBus mode.
+    pub const fn to_dram_mode(self) -> DramRgbMode {
+        match self {
+            Self::Off => DramRgbMode::Off,
+            Self::Steady => DramRgbMode::Static,
+            Self::Breathing => DramRgbMode::Breathing,
+            Self::Flashing | Self::DoubleFlashing | Self::Lightning => DramRgbMode::Flashing,
+            Self::Flowing | Self::Rainbow | Self::RainbowWave | Self::Meteor | Self::Marquee => {
+                DramRgbMode::Rainbow
+            }
+        }
+    }
+}
+
+impl From<LedStyle> for MbLightingMode {
+    fn from(style: LedStyle) -> Self {
+        style.to_mb_mode()
+    }
+}
+
+impl From<LedStyle> for GpuRgbStyle {
+    fn from(style: LedStyle) -> Self {
+        style.to_gpu_style()
+    }
+}
+
+impl From<LedStyle> for DramRgbMode {
+    fn from(style: LedStyle) -> Self {
+        style.to_dram_mode()
+    }
+}
+
+impl FromStr for LedStyle {
+    type Err = HalError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let normalized = s.trim().to_ascii_lowercase().replace(['-', '_', ' '], "");
+        match normalized.as_str() {
+            "off" | "disable" => Ok(Self::Off),
+            "steady" | "static" => Ok(Self::Steady),
+            "breathing" | "breath" => Ok(Self::Breathing),
+            "flashing" => Ok(Self::Flashing),
+            "doubleflashing" => Ok(Self::DoubleFlashing),
+            "flowing" => Ok(Self::Flowing),
+            "rainbow" | "colorcycle" => Ok(Self::Rainbow),
+            "rainbowwave" | "wave" | "flowingrgb" => Ok(Self::RainbowWave),
+            "meteor" => Ok(Self::Meteor),
+            "lightning" => Ok(Self::Lightning),
+            "marquee" => Ok(Self::Marquee),
+            _ => Err(HalError::Other(format!("unknown LED style: {s}"))),
+        }
+    }
+}
+
+/// Per-device RGB parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRgbSetting {
+    pub style: LedStyle,
+    pub rgb1: [u8; 3],
+    pub rgb2: [u8; 3],
+    pub brightness: u8,
+    pub speed: u8,
+}
+
+impl Default for DeviceRgbSetting {
+    fn default() -> Self {
+        Self {
+            style: LedStyle::Steady,
+            rgb1: [255, 0, 0],
+            rgb2: [0, 0, 255],
+            brightness: 100,
+            speed: 50,
+        }
+    }
+}
+
+/// A named Mystic Light profile for Motherboard, GPU, and DRAM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MysticLightProfile {
+    pub name: String,
+    pub mb: DeviceRgbSetting,
+    pub gpu: DeviceRgbSetting,
+    pub dram: DeviceRgbSetting,
+}
+
+impl MysticLightProfile {
+    /// Creates a default Mystic Light profile with the given name.
+    pub fn with_name(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            mb: DeviceRgbSetting::default(),
+            gpu: DeviceRgbSetting::default(),
+            dram: DeviceRgbSetting::default(),
+        }
+    }
+}
+
+impl Default for MysticLightProfile {
+    fn default() -> Self {
+        Self::with_name("Profile 1")
+    }
+}
+
+/// Top-level Mystic Light configuration matching MSI Center Profile 1..3 + Sync All.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MysticLightConfig {
+    pub master_on: bool,
+    pub active_profile: usize,
+    pub sync_all: bool,
+    pub profiles: [MysticLightProfile; MYSTIC_PROFILE_COUNT],
+    pub favorite_colors: [[u8; 3]; FAVORITE_COLOR_COUNT],
+}
+
+impl Default for MysticLightConfig {
+    fn default() -> Self {
+        Self {
+            master_on: true,
+            active_profile: 0,
+            sync_all: false,
+            profiles: std::array::from_fn(|idx| {
+                MysticLightProfile::with_name(format!("Profile {}", idx + 1))
+            }),
+            favorite_colors: [
+                [255, 0, 0],
+                [255, 128, 0],
+                [255, 255, 0],
+                [0, 255, 0],
+                [0, 255, 255],
+                [0, 0, 255],
+                [128, 0, 255],
+                [255, 255, 255],
+            ],
+        }
+    }
+}
+
+impl MysticLightConfig {
+    /// Serializes the Mystic Light configuration to pretty-printed JSON.
+    pub fn to_json(&self) -> HalResult<String> {
+        serde_json::to_string_pretty(self).map_err(|err| {
+            HalError::Other(format!("failed to serialize Mystic Light config: {err}"))
+        })
+    }
+
+    /// Deserializes a Mystic Light configuration from JSON and validates `active_profile`.
+    pub fn from_json(json: &str) -> HalResult<Self> {
+        let cfg: Self = serde_json::from_str(json)
+            .map_err(|err| HalError::Other(format!("failed to parse Mystic Light config: {err}")))?;
+        if cfg.active_profile >= MYSTIC_PROFILE_COUNT {
+            return Err(HalError::Other(format!(
+                "active profile index {} out of range (expected 0..{MYSTIC_PROFILE_COUNT})",
+                cfg.active_profile
+            )));
+        }
+        Ok(cfg)
+    }
+}
+
+/// Per-device result report returned by [`apply_config`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyRgbReport {
+    pub motherboard: Result<(), String>,
+    pub gpu: Result<(), String>,
+    pub dram: Result<(), String>,
+}
+
+impl ApplyRgbReport {
+    /// Returns `true` if all three devices succeeded.
+    pub fn all_ok(&self) -> bool {
+        self.motherboard.is_ok() && self.gpu.is_ok() && self.dram.is_ok()
+    }
+}
+
+fn map_hal_res<T>(res: HalResult<T>) -> Result<(), String> {
+    res.map(|_| ()).map_err(|err| err.to_string())
+}
+
+fn scale_gpu_brightness(brightness_0_100: u8) -> u8 {
+    (brightness_0_100.clamp(1, 100) as u16).div_ceil(20) as u8
+}
+
+fn scale_gpu_speed(speed_0_2: u8) -> u8 {
+    (speed_0_2 + 1).clamp(1, 3)
+}
+
+fn scale_mb_brightness(brightness_0_100: u8) -> u8 {
+    (brightness_0_100.min(100) as u16).div_ceil(10) as u8
+}
+
+/// Applies the active Mystic Light configuration independently to Motherboard, GPU, and DRAM,
+/// isolating per-device errors into [`ApplyRgbReport`].
+pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
+    if !config.master_on {
+        let motherboard = map_hal_res(set_mb_global_led(false));
+        let gpu = map_hal_res(apply_gpu_rgb_nv5000(
+            GpuRgbStyle::Off,
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            1,
+            1,
+            0,
+        ));
+        let dram = map_hal_res(apply_dram_rgb(DramRgbMode::Off, [0, 0, 0], [0, 0, 0]));
+        return ApplyRgbReport {
+            motherboard,
+            gpu,
+            dram,
+        };
+    }
+
+    let profile = &config.profiles[config.active_profile.min(MYSTIC_PROFILE_COUNT - 1)];
+    let mb_cfg = profile.mb;
+    let gpu_cfg = if config.sync_all {
+        profile.mb
+    } else {
+        profile.gpu
+    };
+    let dram_cfg = if config.sync_all {
+        profile.mb
+    } else {
+        profile.dram
+    };
+
+    let motherboard = map_hal_res(set_mb_global_led(true).and_then(|()| {
+        apply_mb_all_zones(
+            mb_cfg.style.into(),
+            mb_cfg.rgb1,
+            mb_cfg.rgb2,
+            scale_mb_brightness(mb_cfg.brightness),
+            mb_cfg.speed.min(2),
+            false,
+        )
+    }));
+
+    let gpu = map_hal_res(apply_gpu_rgb_nv5000(
+        gpu_cfg.style.into(),
+        gpu_cfg.rgb1,
+        gpu_cfg.rgb2,
+        [0, 0, 0],
+        scale_gpu_brightness(gpu_cfg.brightness),
+        scale_gpu_speed(gpu_cfg.speed),
+        1,
+    ));
+
+    let dram = map_hal_res(apply_dram_rgb(
+        dram_cfg.style.into(),
+        dram_cfg.rgb1,
+        dram_cfg.rgb2,
+    ));
+
+    ApplyRgbReport {
+        motherboard,
+        gpu,
+        dram,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn led_style_from_str_parses_variants_and_aliases() {
+        assert_eq!(LedStyle::from_str("off").ok(), Some(LedStyle::Off));
+        assert_eq!(LedStyle::from_str("Static").ok(), Some(LedStyle::Steady));
+        assert_eq!(
+            LedStyle::from_str("double_flashing").ok(),
+            Some(LedStyle::DoubleFlashing)
+        );
+        assert_eq!(
+            LedStyle::from_str("rainbow-wave").ok(),
+            Some(LedStyle::RainbowWave)
+        );
+        assert!(LedStyle::from_str("unknown_mode").is_err());
+    }
+
+    #[test]
+    fn led_style_maps_to_all_hal_enums() {
+        assert_eq!(MbLightingMode::from(LedStyle::Off), MbLightingMode::Off);
+        assert_eq!(
+            MbLightingMode::from(LedStyle::Steady),
+            MbLightingMode::Steady
+        );
+        assert_eq!(
+            MbLightingMode::from(LedStyle::RainbowWave),
+            MbLightingMode::RainbowWave
+        );
+        assert_eq!(
+            MbLightingMode::from(LedStyle::Marquee),
+            MbLightingMode::JRainbow
+        );
+
+        assert_eq!(GpuRgbStyle::from(LedStyle::Breathing), GpuRgbStyle::Breath);
+        assert_eq!(
+            GpuRgbStyle::from(LedStyle::Rainbow),
+            GpuRgbStyle::ColorCycle
+        );
+        assert_eq!(
+            GpuRgbStyle::from(LedStyle::RainbowWave),
+            GpuRgbStyle::FlowingRgb
+        );
+
+        assert_eq!(DramRgbMode::from(LedStyle::Steady), DramRgbMode::Static);
+        assert_eq!(
+            DramRgbMode::from(LedStyle::DoubleFlashing),
+            DramRgbMode::Flashing
+        );
+        assert_eq!(DramRgbMode::from(LedStyle::Meteor), DramRgbMode::Rainbow);
+    }
+
+    #[test]
+    fn mystic_light_config_json_round_trip_and_validation() {
+        let mut cfg = MysticLightConfig {
+            sync_all: true,
+            active_profile: 1,
+            ..Default::default()
+        };
+        cfg.profiles[1].mb = DeviceRgbSetting {
+            style: LedStyle::Breathing,
+            rgb1: [12, 34, 56],
+            rgb2: [78, 90, 12],
+            brightness: 80,
+            speed: 40,
+        };
+
+        let json = cfg.to_json().expect("serialize mystic light config");
+        let parsed = MysticLightConfig::from_json(&json).expect("parse mystic light config");
+        assert_eq!(parsed, cfg);
+
+        let invalid_json = json.replace("\"active_profile\": 1", "\"active_profile\": 3");
+        assert!(MysticLightConfig::from_json(&invalid_json).is_err());
+    }
+}

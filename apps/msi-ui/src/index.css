@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: #12141a;
+    color: #f1f5f9;
+    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-variant-numeric: tabular-nums;
+    overflow-x: hidden;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #12141a;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #262b38;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3b4256;
+}
+
+/* Sleek range slider */
+input[type="range"].msi-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  background: #262b38;
+  outline: none;
+}
+
+input[type="range"].msi-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: linear-gradient(135deg, #e11d48, #6366f1);
+  border: 2px solid #f8fafc;
+  cursor: pointer;
+  box-shadow: 0 0 8px rgba(225, 29, 72, 0.45);
+  transition: transform 0.12s ease;
+}
+
+input[type="range"].msi-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}

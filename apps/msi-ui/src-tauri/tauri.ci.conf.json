@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "externalBin": [
+      "bin/msi-service",
+      "bin/msi-cli"
+    ]
+  }
+}
