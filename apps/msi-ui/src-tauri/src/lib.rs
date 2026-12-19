@@ -37,11 +37,15 @@ impl Default for AppLifecycleState {
     }
 }
 
-/// Service connectivity status returned to the frontend.
+/// Service connectivity status returned to the frontend (mirrors `ServiceStatus` in `types.ts`).
 #[derive(Debug, Clone, Serialize)]
 pub struct ServiceStatus {
-    pub online: bool,
+    /// `msi-service` answered a `Ping` over the named pipe.
+    pub running: bool,
+    /// Hardware access runs with Administrator rights (via the service or an elevated UI).
+    pub elevated: bool,
     pub mode: String,
+    pub version: String,
 }
 
 /// Returns `<exe_dir>/data` for local fallback configuration persistence.
@@ -149,14 +153,12 @@ fn try_service_json<T: DeserializeOwned>(req: &ServiceRequest) -> Result<Option<
 
 #[tauri::command]
 async fn get_service_status() -> Result<ServiceStatus, String> {
-    let online = matches!(send_service_request(&ServiceRequest::Ping), Ok(resp) if resp.ok);
+    let running = matches!(send_service_request(&ServiceRequest::Ping), Ok(resp) if resp.ok);
     Ok(ServiceStatus {
-        online,
-        mode: if online {
-            String::from("service")
-        } else {
-            String::from("in-process")
-        },
+        running,
+        elevated: running || msi_core::msi_hal::privilege::is_process_elevated(),
+        mode: String::from(if running { "Service" } else { "Direct HAL" }),
+        version: String::from(env!("CARGO_PKG_VERSION")),
     })
 }
 

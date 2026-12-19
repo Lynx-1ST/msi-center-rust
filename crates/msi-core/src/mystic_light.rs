@@ -249,8 +249,17 @@ fn scale_gpu_brightness(brightness_0_100: u8) -> u8 {
     (brightness_0_100.clamp(1, 100) as u16).div_ceil(20) as u8
 }
 
-fn scale_gpu_speed(speed_0_2: u8) -> u8 {
-    (speed_0_2 + 1).clamp(1, 3)
+/// Maps the UI speed slider (`0..=100%`) to the 3 hardware levels (`0 = Low`, `1 = Medium`, `2 = High`).
+fn speed_level(speed_0_100: u8) -> u8 {
+    match speed_0_100 {
+        0..=33 => 0,
+        34..=66 => 1,
+        _ => 2,
+    }
+}
+
+fn scale_gpu_speed(speed_0_100: u8) -> u8 {
+    speed_level(speed_0_100) + 1
 }
 
 fn scale_mb_brightness(brightness_0_100: u8) -> u8 {
@@ -298,7 +307,7 @@ pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
             mb_cfg.rgb1,
             mb_cfg.rgb2,
             scale_mb_brightness(mb_cfg.brightness),
-            mb_cfg.speed.min(2),
+            speed_level(mb_cfg.speed),
             false,
         )
     }));
@@ -329,6 +338,16 @@ pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_percent_maps_to_three_hardware_levels() {
+        assert_eq!(speed_level(0), 0);
+        assert_eq!(speed_level(33), 0);
+        assert_eq!(speed_level(50), 1);
+        assert_eq!(speed_level(100), 2);
+        assert_eq!(scale_gpu_speed(0), 1);
+        assert_eq!(scale_gpu_speed(100), 3);
+    }
 
     #[test]
     fn led_style_from_str_parses_variants_and_aliases() {

@@ -290,7 +290,7 @@ export const api = {
   setFanManual: (channelIdx: number, dutyPct: number): Promise<void> =>
     callCommand(
       "set_fan_manual",
-      { channelIdx, dutyPct },
+      { channel: channelIdx, dutyPct },
       () => {
         const profile =
           mockCoolingConfig.profiles[mockCoolingConfig.active_profile];
@@ -340,7 +340,7 @@ export const api = {
     }),
 
   setMasterLed: (on: boolean): Promise<void> =>
-    callCommand("set_master_led", { on }, () => {
+    callCommand("set_master_led", { enable: on }, () => {
       mockMysticConfig.master_on = on;
     }),
 
@@ -366,8 +366,8 @@ export const api = {
       },
       gpu_error: null,
       dram: [
-        { slot: 1, chip_id: 0x0110 },
-        { slot: 3, chip_id: 0x0110 },
+        { slot: 1, spd_addr7: 0x51, ene_addr7: 0x71, chip_id: 0x0268 },
+        { slot: 3, spd_addr7: 0x53, ene_addr7: 0x73, chip_id: 0x0268 },
       ],
       dram_error: null,
     })),

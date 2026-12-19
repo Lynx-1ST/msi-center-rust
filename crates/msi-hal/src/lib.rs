@@ -6,6 +6,7 @@ pub mod cpu_amd;
 pub mod error;
 pub mod gpu_nvidia;
 pub mod pawnio;
+pub mod privilege;
 pub mod rgb_dram_smbus;
 pub mod rgb_mb_hid;
 pub mod storage_sys;

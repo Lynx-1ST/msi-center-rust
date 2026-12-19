@@ -4,7 +4,7 @@ export interface ServiceStatus {
   running: boolean;
   elevated: boolean;
   mode: string;
-  version?: string;
+  version: string;
 }
 
 export interface CpuTelemetry {
@@ -56,7 +56,8 @@ export interface SuperIoSnapshot {
   temps: TempReading[];
 }
 
-export type HealthStatus = "Healthy" | "Warning" | "Critical" | "Unknown" | string;
+/** Mirrors `msi_hal::storage_sys::HealthStatus` (MSI SSD Doctor thresholds). */
+export type HealthStatus = "Healthy" | "Good" | "Warning" | "Bad" | "Unknown";
 
 export interface StorageDriveInfo {
   disk_number: number;
@@ -208,6 +209,8 @@ export interface MbHidInfo {
 
 export interface DramDimmInfo {
   slot: number;
+  spd_addr7: number;
+  ene_addr7: number;
   chip_id: number;
 }
 

@@ -74,15 +74,14 @@ function SmallDonut({
 }
 
 function HealthBadge({ status }: { status: StorageDriveInfo["health_status"] }) {
-  const normalized = String(status).toLowerCase();
-  const style =
-    normalized === "healthy"
-      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-      : normalized === "warning"
-      ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
-      : normalized === "critical"
-      ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
-      : "bg-slate-700/40 text-slate-300 border-slate-600/40";
+  const styles: Record<StorageDriveInfo["health_status"], string> = {
+    Healthy: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+    Good: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+    Warning: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+    Bad: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+    Unknown: "bg-slate-700/40 text-slate-300 border-slate-600/40",
+  };
+  const style = styles[status] ?? styles.Unknown;
 
   return (
     <span
