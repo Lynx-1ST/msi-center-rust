@@ -223,6 +223,7 @@ export interface RgbProbeSnapshot {
   gpu_error: string | null;
   dram: DramDimmInfo[];
   dram_error: string | null;
+  conflicts?: string[];
 }
 
 export type RustResult = { Ok: null } | { Err: string };

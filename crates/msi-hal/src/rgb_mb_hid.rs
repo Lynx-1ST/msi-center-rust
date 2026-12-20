@@ -3,6 +3,17 @@
 use std::ffi::c_void;
 use std::mem::{size_of, transmute_copy};
 use std::ptr;
+use std::sync::Mutex;
+
+static HID_LOCK: Mutex<()> = Mutex::new(());
+
+const PRIMARY_ALL_ZONES: [MbZone; 5] = [
+    MbZone::Jrgb1,
+    MbZone::Jrgb2,
+    MbZone::Jrainbow1,
+    MbZone::Jrainbow2,
+    MbZone::OnboardLed,
+];
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -584,8 +595,6 @@ fn get_feature_report(hid: &HidDll, dev: &HidDevice) -> HalResult<[u8; FEATURE_R
         let code = unsafe { GetLastError() };
         return Err(map_win32_error(code, "HidD_GetFeature(0x52)"));
     }
-    // `MSI_7B10Led.Get_CurrentLedSetting()` subtracts 4 from FeatureData[62] after GetFeature.
-    buf[62] = buf[62].wrapping_sub(4);
     Ok(buf)
 }
 
@@ -660,6 +669,7 @@ pub(crate) fn patch_zone_block(
 
 /// Probe the MSI motherboard Mystic Light USB HID controller (`VID_0DB0&PID_0076`).
 pub fn probe_mb_hid() -> HalResult<MbHidInfo> {
+    let _guard = HID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hid = HidDll::load()?;
     let (path, dev, attrs) = open_msi_mb_hid(&hid)?;
     let serial = read_serial_string(&hid, &dev);
@@ -678,6 +688,7 @@ pub fn probe_mb_hid() -> HalResult<MbHidInfo> {
 
 /// Toggle the motherboard global Mystic Light LED switch (`Set_LEDGlobal`).
 pub fn set_mb_global_led(on: bool) -> HalResult<()> {
+    let _guard = HID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hid = HidDll::load()?;
     let (_path, dev, _attrs) = open_msi_mb_hid(&hid)?;
     let report = build_set_led_global_report(on);
@@ -697,6 +708,7 @@ pub fn apply_mb_zone(
     speed_0_2: u8,
     save_flash: bool,
 ) -> HalResult<()> {
+    let _guard = HID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hid = HidDll::load()?;
     let (_path, dev, _attrs) = open_msi_mb_hid(&hid)?;
     let mut report = get_feature_report(&hid, &dev)?;
@@ -723,21 +735,11 @@ pub fn apply_mb_all_zones(
     speed_0_2: u8,
     save_flash: bool,
 ) -> HalResult<()> {
-    const ALL_ZONES: [MbZone; 8] = [
-        MbZone::Jrgb1,
-        MbZone::Jpipe1,
-        MbZone::Jpipe2,
-        MbZone::Jrainbow1,
-        MbZone::Jrainbow2,
-        MbZone::Jcorsair,
-        MbZone::OnboardLed,
-        MbZone::Jrgb2,
-    ];
-
+    let _guard = HID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hid = HidDll::load()?;
     let (_path, dev, _attrs) = open_msi_mb_hid(&hid)?;
     let mut report = get_feature_report(&hid, &dev)?;
-    for zone in ALL_ZONES {
+    for zone in PRIMARY_ALL_ZONES {
         patch_zone_block(
             &mut report,
             zone,
@@ -865,6 +867,28 @@ mod tests {
         assert_eq!(set_off[0], 0x01);
         assert_eq!(set_off[1], 0xBB);
         assert_eq!(set_off[6], 0);
+    }
+
+    #[test]
+    fn primary_all_zones_leaves_corsair_metadata_bytes_untouched() {
+        let mut report = [0u8; FEATURE_REPORT_LEN];
+        report[61] = 0xAA;
+        report[62] = 0xBB;
+
+        for zone in PRIMARY_ALL_ZONES {
+            patch_zone_block(
+                &mut report,
+                zone,
+                MbLightingMode::Steady,
+                [10, 20, 30],
+                [40, 50, 60],
+                10,
+                1,
+            );
+        }
+
+        assert_eq!(report[61], 0xAA);
+        assert_eq!(report[62], 0xBB);
     }
 
     #[test]

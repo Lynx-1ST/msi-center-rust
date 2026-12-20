@@ -15,7 +15,11 @@ use msi_core::{
     HardwareSnapshot,
     cooling::{COOLING_PROFILE_COUNT, CoolingConfig, FanControlMode, FrozrAiMode},
     ipc::{ServiceRequest, ServiceResponse, local_user_config_dir, send_service_request},
-    mystic_light::{MysticLightConfig, apply_config as apply_mystic_light},
+    msi_hal::privilege::SingleInstanceGuard,
+    mystic_light::{
+        MysticLightConfig, RgbTarget, apply_config as apply_mystic_light,
+        apply_target as apply_mystic_light_target,
+    },
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tauri::{
@@ -501,6 +505,7 @@ async fn save_mystic_light_config(config: MysticLightConfig) -> Result<(), Strin
 #[tauri::command]
 async fn apply_mystic_light_config(
     config: Option<MysticLightConfig>,
+    target: Option<RgbTarget>,
 ) -> Result<serde_json::Value, String> {
     run_blocking(move || {
         let resolved = match config {
@@ -512,6 +517,20 @@ async fn apply_mystic_light_config(
                 }
             }
         };
+        if let Some(t) = target
+            && !resolved.sync_all
+            && resolved.master_on
+        {
+            if let Some(report) = try_service_json(&ServiceRequest::ApplyMysticLightTarget {
+                config: resolved.clone(),
+                target: t,
+            })? {
+                return Ok(report);
+            }
+            save_local_mystic_light_config(&resolved)?;
+            return serde_json::to_value(apply_mystic_light_target(&resolved, Some(t)))
+                .map_err(|err| err.to_string());
+        }
         if let Some(report) =
             try_service_json(&ServiceRequest::ApplyMysticLightConfig(resolved.clone()))?
         {
@@ -580,6 +599,12 @@ fn show_or_recreate_main_window(app: &AppHandle) {
 /// Initializes and runs the Tauri v2 application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let Some(_single_instance) = SingleInstanceGuard::acquire("Local\\MsiCenterRustUiSingleInstance")
+    else {
+        eprintln!("msi-ui is already running; exiting duplicate instance");
+        return;
+    };
+
     let builder = tauri::Builder::default()
         .manage(AppLifecycleState::default())
         .invoke_handler(tauri::generate_handler![

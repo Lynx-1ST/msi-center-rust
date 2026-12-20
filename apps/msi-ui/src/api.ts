@@ -252,7 +252,7 @@ export const api = {
       running: false,
       elevated: false,
       mode: "Browser Preview (Mock)",
-      version: "0.1.2",
+      version: "0.1.3",
     })),
 
   startElevatedService: (): Promise<void> =>
@@ -332,15 +332,22 @@ export const api = {
       mockMysticConfig = structuredClone(config);
     }),
 
-  applyMysticLightConfig: (config: MysticLightConfig): Promise<ApplyRgbReport> =>
-    callCommand("apply_mystic_light_config", { config }, () => {
-      mockMysticConfig = structuredClone(config);
-      return {
-        motherboard: { Ok: null },
-        gpu: { Ok: null },
-        dram: { Ok: null },
-      };
-    }),
+  applyMysticLightConfig: (
+    config: MysticLightConfig,
+    target?: "mb" | "gpu" | "dram"
+  ): Promise<ApplyRgbReport> =>
+    callCommand(
+      "apply_mystic_light_config",
+      { config, target: config.sync_all ? null : (target ?? null) },
+      () => {
+        mockMysticConfig = structuredClone(config);
+        return {
+          motherboard: { Ok: null },
+          gpu: { Ok: null },
+          dram: { Ok: null },
+        };
+      }
+    ),
 
   setMasterLed: (on: boolean): Promise<ApplyRgbReport> =>
     callCommand("set_master_led", { enable: on }, () => {
@@ -378,5 +385,6 @@ export const api = {
         { slot: 3, spd_addr7: 0x53, ene_addr7: 0x73, chip_id: 0x0268 },
       ],
       dram_error: null,
+      conflicts: [],
     })),
 };

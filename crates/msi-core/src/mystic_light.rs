@@ -226,7 +226,16 @@ impl MysticLightConfig {
     }
 }
 
-/// Per-device result report returned by [`apply_config`].
+/// Device target selector for per-device Mystic Light updates when `sync_all` is `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RgbTarget {
+    Mb,
+    Gpu,
+    Dram,
+}
+
+/// Per-device result report returned by [`apply_config`] and [`apply_target`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApplyRgbReport {
     pub motherboard: Result<(), String>,
@@ -282,9 +291,9 @@ fn scale_rgb_brightness(rgb: [u8; 3], brightness_0_100: u8) -> [u8; 3] {
     ]
 }
 
-/// Applies the active Mystic Light configuration independently to Motherboard, GPU, and DRAM,
-/// isolating per-device errors into [`ApplyRgbReport`].
-pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
+/// Applies the active Mystic Light configuration across all devices (`target == None` or
+/// `sync_all == true`) or only the selected [`RgbTarget`] (`sync_all == false`).
+pub fn apply_target(config: &MysticLightConfig, target: Option<RgbTarget>) -> ApplyRgbReport {
     if !config.master_on {
         let motherboard = map_hal_res(set_mb_global_led(false));
         let gpu = map_hal_res(apply_gpu_rgb_nv5000(
@@ -317,45 +326,67 @@ pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
         profile.dram
     };
 
-    let motherboard = map_hal_res(set_mb_global_led(true).and_then(|()| {
-        apply_mb_all_zones(
-            mb_cfg.style.into(),
-            mb_cfg.rgb1,
-            mb_cfg.rgb2,
-            scale_mb_brightness(mb_cfg.brightness),
-            speed_level(mb_cfg.speed),
-            true,
-        )
-    }));
+    let apply_mb = config.sync_all || matches!(target, None | Some(RgbTarget::Mb));
+    let apply_gpu = config.sync_all || matches!(target, None | Some(RgbTarget::Gpu));
+    let apply_dram = config.sync_all || matches!(target, None | Some(RgbTarget::Dram));
 
-    let gpu = map_hal_res(apply_gpu_rgb_nv5000(
-        gpu_cfg.style.into(),
-        gpu_cfg.rgb1,
-        gpu_cfg.rgb2,
-        gpu_cfg.rgb2,
-        scale_gpu_brightness(gpu_cfg.brightness),
-        scale_gpu_speed(gpu_cfg.speed),
-        gpu_color_mode(gpu_cfg.style),
-    ));
-
-    let dram_rgb1 = scale_rgb_brightness(dram_cfg.rgb1, dram_cfg.brightness);
-    let dram_rgb2 = if dram_cfg.style == LedStyle::Steady {
-        dram_rgb1
+    let motherboard = if apply_mb {
+        map_hal_res(set_mb_global_led(true).and_then(|()| {
+            apply_mb_all_zones(
+                mb_cfg.style.into(),
+                mb_cfg.rgb1,
+                mb_cfg.rgb2,
+                scale_mb_brightness(mb_cfg.brightness),
+                speed_level(mb_cfg.speed),
+                true,
+            )
+        }))
     } else {
-        scale_rgb_brightness(dram_cfg.rgb2, dram_cfg.brightness)
+        Ok(())
     };
-    let dram = map_hal_res(apply_dram_rgb(
-        dram_cfg.style.into(),
-        dram_rgb1,
-        dram_rgb2,
-        speed_level(dram_cfg.speed),
-    ));
+
+    let gpu = if apply_gpu {
+        map_hal_res(apply_gpu_rgb_nv5000(
+            gpu_cfg.style.into(),
+            gpu_cfg.rgb1,
+            gpu_cfg.rgb2,
+            gpu_cfg.rgb2,
+            scale_gpu_brightness(gpu_cfg.brightness),
+            scale_gpu_speed(gpu_cfg.speed),
+            gpu_color_mode(gpu_cfg.style),
+        ))
+    } else {
+        Ok(())
+    };
+
+    let dram = if apply_dram {
+        let dram_rgb1 = scale_rgb_brightness(dram_cfg.rgb1, dram_cfg.brightness);
+        let dram_rgb2 = if dram_cfg.style == LedStyle::Steady {
+            dram_rgb1
+        } else {
+            scale_rgb_brightness(dram_cfg.rgb2, dram_cfg.brightness)
+        };
+        map_hal_res(apply_dram_rgb(
+            dram_cfg.style.into(),
+            dram_rgb1,
+            dram_rgb2,
+            speed_level(dram_cfg.speed),
+        ))
+    } else {
+        Ok(())
+    };
 
     ApplyRgbReport {
         motherboard,
         gpu,
         dram,
     }
+}
+
+/// Applies the active Mystic Light configuration independently to Motherboard, GPU, and DRAM,
+/// isolating per-device errors into [`ApplyRgbReport`].
+pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
+    apply_target(config, None)
 }
 
 #[cfg(test)]
@@ -419,6 +450,16 @@ mod tests {
             DramRgbMode::Flashing
         );
         assert_eq!(DramRgbMode::from(LedStyle::Meteor), DramRgbMode::Rainbow);
+    }
+
+    #[test]
+    fn rgb_target_serializes_lowercase() {
+        assert_eq!(serde_json::to_string(&RgbTarget::Mb).unwrap(), "\"mb\"");
+        assert_eq!(serde_json::to_string(&RgbTarget::Gpu).unwrap(), "\"gpu\"");
+        assert_eq!(
+            serde_json::to_string(&RgbTarget::Dram).unwrap(),
+            "\"dram\""
+        );
     }
 
     #[test]

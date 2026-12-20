@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
+  Copy,
   Link2,
   Palette,
   Power,
@@ -169,6 +171,10 @@ export function MysticLightTab() {
   const [target, setTarget] = useState<DeviceTarget>("mb");
   const [applying, setApplying] = useState(false);
   const [report, setReport] = useState<ApplyRgbReport | null>(null);
+  const [lastAppliedTarget, setLastAppliedTarget] = useState<
+    DeviceTarget | "all" | null
+  >(null);
+  const [copiedCmd, setCopiedCmd] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
@@ -235,6 +241,7 @@ export function MysticLightTab() {
     setConfig((prev) => (prev ? { ...prev, master_on: nextOn } : prev));
     try {
       const res = await api.setMasterLed(nextOn);
+      setLastAppliedTarget("all");
       setReport(res);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -244,9 +251,11 @@ export function MysticLightTab() {
   const handleApply = async () => {
     setApplying(true);
     setErrorMsg(null);
+    const applyScope = config.sync_all ? undefined : target;
     try {
       await api.saveMysticLightConfig(config);
-      const res = await api.applyMysticLightConfig(config);
+      const res = await api.applyMysticLightConfig(config, applyScope);
+      setLastAppliedTarget(config.sync_all ? "all" : target);
       setReport(res);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -255,10 +264,53 @@ export function MysticLightTab() {
     }
   };
 
+  const stopConflictCmd =
+    "Stop-Service Mystic_Light_Service,LightKeeperService -Force; Stop-Process -Name LEDKeeper2 -Force -ErrorAction SilentlyContinue";
+
+  const handleCopyStopCmd = async () => {
+    try {
+      await navigator.clipboard.writeText(stopConflictCmd);
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 2000);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts
+    }
+  };
+
   const rgbCss = `rgb(${currentSetting.rgb1[0]}, ${currentSetting.rgb1[1]}, ${currentSetting.rgb1[2]})`;
 
   return (
     <div className="space-y-4">
+      {probe?.conflicts && probe.conflicts.length > 0 && (
+        <div className="bg-rose-500/10 border border-rose-500/35 rounded-2xl p-4 text-xs text-rose-100 space-y-2">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1 flex-1">
+              <div className="font-semibold text-rose-200">
+                MSI Mystic Light Conflict Detected ({probe.conflicts.join(", ")})
+              </div>
+              <p className="text-rose-200/80 leading-relaxed">
+                MSI Center&apos;s Mystic Light process is running concurrently and
+                competing for USB HID / GPU I2C / SMBus. Stopping only Mystic
+                Light keeps MSI_Center_Service SDK working:
+              </p>
+              <div className="flex items-center gap-2 pt-1">
+                <code className="flex-1 bg-[#12141a] border border-rose-500/30 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-200 font-mono overflow-x-auto select-all">
+                  {stopConflictCmd}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyStopCmd()}
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#12141a] border border-rose-500/30 text-[11px] text-rose-200 hover:text-white cursor-pointer shrink-0"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>{copiedCmd ? "Copied" : "Copy"}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       {errorMsg && (
         <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-2.5 text-xs text-amber-200 flex items-center justify-between gap-2">
           <span>{errorMsg}</span>
@@ -353,7 +405,13 @@ export function MysticLightTab() {
             className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-[#e11d48] to-[#6366f1] text-white hover:opacity-95 disabled:opacity-50 cursor-pointer"
           >
             <Check className="w-3.5 h-3.5" />
-            <span>{applying ? "Applying..." : "Apply"}</span>
+            <span>
+              {applying
+                ? "Applying..."
+                : config.sync_all
+                  ? "Apply All"
+                  : `Apply ${target.toUpperCase()}`}
+            </span>
           </button>
         </div>
       </div>
@@ -576,20 +634,35 @@ export function MysticLightTab() {
                 Apply Report
               </div>
               <div className="grid grid-cols-3 gap-2 text-[11px]">
-                {(["motherboard", "gpu", "dram"] as const).map((k) => {
-                  const r = report[k];
+                {(
+                  [
+                    { key: "motherboard", dev: "mb" },
+                    { key: "gpu", dev: "gpu" },
+                    { key: "dram", dev: "dram" },
+                  ] as const
+                ).map(({ key, dev }) => {
+                  const r = report[key];
                   const ok = "Ok" in r;
+                  const skipped =
+                    ok &&
+                    lastAppliedTarget !== null &&
+                    lastAppliedTarget !== "all" &&
+                    lastAppliedTarget !== dev;
                   return (
                     <div
-                      key={k}
+                      key={key}
                       className={`px-2 py-1 rounded-lg border ${
-                        ok
-                          ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
-                          : "bg-amber-500/10 border-amber-500/30 text-amber-200"
+                        skipped
+                          ? "bg-[#1a1d26] border-[#262b38] text-slate-400"
+                          : ok
+                            ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                            : "bg-amber-500/10 border-amber-500/30 text-amber-200"
                       }`}
                     >
-                      <span className="uppercase font-medium">{k}: </span>
-                      <span>{ok ? "OK" : r.Err}</span>
+                      <span className="uppercase font-medium">{key}: </span>
+                      <span>
+                        {skipped ? "Skipped" : ok ? "OK" : r.Err}
+                      </span>
                     </div>
                   );
                 })}

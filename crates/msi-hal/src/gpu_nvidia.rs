@@ -6,6 +6,9 @@
 
 use std::ffi::{c_char, c_void};
 use std::path::Path;
+use std::sync::Mutex;
+
+static GPU_I2C_LOCK: Mutex<()> = Mutex::new(());
 
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -847,6 +850,92 @@ pub fn set_gpu_cooler_boost(enable: bool) -> HalResult<()> {
     nvapi.set_fan_coolers_control(gpu, &mut buf, "Cooler Boost")
 }
 
+/// Builds the exact per-style NV5000 I2C register write sequence matching `CControl.cs!NV5000_Preview`.
+pub(crate) fn build_nv5000_writes(
+    style: GpuRgbStyle,
+    rgb1: [u8; 3],
+    rgb2: [u8; 3],
+    rgb3: [u8; 3],
+    brightness_1_5: u8,
+    speed_1_3: u8,
+    color_mode: u8,
+) -> Vec<(u8, Vec<u8>)> {
+    let mut writes = Vec::with_capacity(9);
+    writes.push((0x06, vec![0x01]));
+
+    if style == GpuRgbStyle::Off {
+        writes.push((0x22, vec![GpuRgbStyle::Off as u8]));
+        writes.push((0x3F, vec![0x00]));
+        return writes;
+    }
+
+    let bgr1 = rgb_to_bgr(rgb1).to_vec();
+    let bgr2 = rgb_to_bgr(rgb2).to_vec();
+    let bgr3 = rgb_to_bgr(rgb3).to_vec();
+    let bright = encode_nv5000_brightness(brightness_1_5);
+    let speed = encode_nv5000_speed(speed_1_3);
+
+    match style {
+        GpuRgbStyle::Off => unreachable!(),
+        GpuRgbStyle::Steady => {
+            writes.push((0x27, bgr1));
+            writes.push((0x36, vec![bright]));
+            writes.push((0x22, vec![style as u8]));
+        }
+        GpuRgbStyle::Breath => {
+            writes.push((0x27, bgr1));
+            writes.push((0x28, bgr2));
+            writes.push((0x36, vec![bright]));
+            writes.push((0x38, vec![speed]));
+            writes.push((0x22, vec![style as u8]));
+        }
+        GpuRgbStyle::Flashing
+        | GpuRgbStyle::DoubleFlashing
+        | GpuRgbStyle::Flowing
+        | GpuRgbStyle::FlowingRgb
+        | GpuRgbStyle::Meteor
+        | GpuRgbStyle::Marquee => {
+            writes.push((0x27, bgr1));
+            writes.push((0x36, vec![bright]));
+            writes.push((0x38, vec![speed]));
+            writes.push((0x22, vec![style as u8]));
+        }
+        GpuRgbStyle::Lightning => {
+            writes.push((0x36, vec![bright]));
+            writes.push((0x38, vec![speed]));
+            writes.push((0x22, vec![style as u8]));
+        }
+        GpuRgbStyle::ColorCycle => {
+            writes.push((0x46, vec![color_mode]));
+            if color_mode != 0 {
+                writes.push((0x27, bgr1));
+                writes.push((0x28, bgr2));
+                writes.push((0x29, bgr3));
+            }
+            writes.push((0x36, vec![bright]));
+            writes.push((0x38, vec![speed]));
+            writes.push((0x22, vec![style as u8]));
+        }
+        GpuRgbStyle::Wave => {
+            writes.push((0x46, vec![color_mode]));
+            if color_mode != 0 {
+                writes.push((0x29, bgr1));
+                writes.push((0x27, bgr2));
+                writes.push((0x28, bgr3));
+            }
+            writes.push((0x36, vec![bright]));
+            writes.push((0x38, vec![speed]));
+            writes.push((0x22, vec![style as u8]));
+        }
+        GpuRgbStyle::Default => {
+            writes.push((0x22, vec![style as u8]));
+        }
+    }
+
+    writes.push((0x3F, vec![0x00]));
+    writes
+}
+
 /// Applies an NV5000 Mystic Light RGB effect over NVAPI I2C (`0xD0`).
 pub fn apply_gpu_rgb_nv5000(
     style: GpuRgbStyle,
@@ -857,44 +946,23 @@ pub fn apply_gpu_rgb_nv5000(
     speed_1_3: u8,
     color_mode: u8,
 ) -> HalResult<()> {
+    let _guard = GPU_I2C_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let nvapi = NvApiSession::open()?;
     let gpu = nvapi.first_physical_gpu()?;
 
-    nvapi.i2c_write_bytes(gpu, 0x06, &mut [0x01])?;
-    std::thread::sleep(std::time::Duration::from_millis(5));
-
-    if style == GpuRgbStyle::Off {
-        nvapi.i2c_write_bytes(gpu, 0x22, &mut [GpuRgbStyle::Off as u8])?;
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        nvapi.i2c_write_bytes(gpu, 0x3F, &mut [0x00])?;
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        return Ok(());
+    for (reg, mut data) in build_nv5000_writes(
+        style,
+        rgb1,
+        rgb2,
+        rgb3,
+        brightness_1_5,
+        speed_1_3,
+        color_mode,
+    ) {
+        nvapi.i2c_write_bytes(gpu, reg, &mut data)?;
+        let delay_ms = if reg == 0x22 { 10 } else { 5 };
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
     }
-
-    let mut bgr1 = rgb_to_bgr(rgb1);
-    let mut bgr2 = rgb_to_bgr(rgb2);
-    let mut bgr3 = rgb_to_bgr(rgb3);
-    nvapi.i2c_write_bytes(gpu, 0x27, &mut bgr1)?;
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    nvapi.i2c_write_bytes(gpu, 0x28, &mut bgr2)?;
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    nvapi.i2c_write_bytes(gpu, 0x29, &mut bgr3)?;
-    std::thread::sleep(std::time::Duration::from_millis(5));
-
-    let mut brightness = [encode_nv5000_brightness(brightness_1_5)];
-    let mut speed = [encode_nv5000_speed(speed_1_3)];
-    let mut mode = [color_mode];
-    nvapi.i2c_write_bytes(gpu, 0x36, &mut brightness)?;
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    nvapi.i2c_write_bytes(gpu, 0x38, &mut speed)?;
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    nvapi.i2c_write_bytes(gpu, 0x46, &mut mode)?;
-    std::thread::sleep(std::time::Duration::from_millis(5));
-
-    nvapi.i2c_write_bytes(gpu, 0x22, &mut [style as u8])?;
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    nvapi.i2c_write_bytes(gpu, 0x3F, &mut [0x00])?;
-    std::thread::sleep(std::time::Duration::from_millis(5));
     Ok(())
 }
 
@@ -1304,5 +1372,71 @@ mod tests {
         assert_eq!(read_u32_le(&duty_buf, 0x2c), Some(2));
         assert_eq!(read_u32_le(&duty_buf, 0x30), Some(100));
         assert_eq!(read_u32_le(&duty_buf, 0x34), Some(1));
+    }
+
+    #[test]
+    fn nv5000_per_style_registers_match_ccontrol_spec() {
+        let steady = build_nv5000_writes(
+            GpuRgbStyle::Steady,
+            [10, 20, 30],
+            [40, 50, 60],
+            [70, 80, 90],
+            5,
+            2,
+            1,
+        );
+        let steady_regs: Vec<u8> = steady.iter().map(|(r, _)| *r).collect();
+        assert_eq!(steady_regs, vec![0x06, 0x27, 0x36, 0x22, 0x3F]);
+
+        let breath = build_nv5000_writes(
+            GpuRgbStyle::Breath,
+            [10, 20, 30],
+            [40, 50, 60],
+            [70, 80, 90],
+            3,
+            2,
+            1,
+        );
+        let breath_regs: Vec<u8> = breath.iter().map(|(r, _)| *r).collect();
+        assert_eq!(breath_regs, vec![0x06, 0x27, 0x28, 0x36, 0x38, 0x22, 0x3F]);
+
+        let flowing = build_nv5000_writes(
+            GpuRgbStyle::Flowing,
+            [10, 20, 30],
+            [40, 50, 60],
+            [70, 80, 90],
+            4,
+            3,
+            1,
+        );
+        let flowing_regs: Vec<u8> = flowing.iter().map(|(r, _)| *r).collect();
+        assert_eq!(flowing_regs, vec![0x06, 0x27, 0x36, 0x38, 0x22, 0x3F]);
+
+        let cycle_rainbow = build_nv5000_writes(
+            GpuRgbStyle::ColorCycle,
+            [1, 2, 3],
+            [4, 5, 6],
+            [7, 8, 9],
+            5,
+            2,
+            0,
+        );
+        let cycle_regs: Vec<u8> = cycle_rainbow.iter().map(|(r, _)| *r).collect();
+        assert_eq!(cycle_regs, vec![0x06, 0x46, 0x36, 0x38, 0x22, 0x3F]);
+
+        let wave_user = build_nv5000_writes(
+            GpuRgbStyle::Wave,
+            [1, 2, 3],
+            [4, 5, 6],
+            [7, 8, 9],
+            5,
+            2,
+            1,
+        );
+        let wave_regs: Vec<u8> = wave_user.iter().map(|(r, _)| *r).collect();
+        assert_eq!(
+            wave_regs,
+            vec![0x06, 0x46, 0x29, 0x27, 0x28, 0x36, 0x38, 0x22, 0x3F]
+        );
     }
 }

@@ -10,7 +10,7 @@ exclude = ["apps/msi-ui/src-tauri"]
 
 [workspace.package]
 edition = "2024"
-version = "0.1.2"
+version = "0.1.3"
 license = "MIT"
 
 [workspace.dependencies]

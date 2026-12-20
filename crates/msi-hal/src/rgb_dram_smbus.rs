@@ -45,7 +45,7 @@ pub enum DramControllerKind {
 }
 
 impl DramControllerKind {
-    /// Returns `(reg_direct, reg_mode, reg_speed, reg_color_base, reg_apply)` for this bank.
+    /// Returns `(reg_direct, reg_mode, reg_direction, reg_color_base, reg_apply)` for this bank.
     pub(crate) const fn registers(self) -> (u16, u16, u16, u16, u16) {
         match self {
             Self::Ene80xx => (0x8020, 0x8021, 0x8022, 0x8160, 0x802F),
@@ -221,7 +221,7 @@ fn scan_dimms_on_port(pio: &PawnIoHandle, port: i64) -> Vec<DramDimmInfo> {
         ) || matches!(
             smbus_read_byte(pio, spd_addr7, 0x02),
             Ok(SPD_DDR5_DEVICE_TYPE)
-        );
+        ) || smbus_read_byte(pio, spd_addr7, 0x00).is_ok();
         if !is_ddr5 {
             continue;
         }
@@ -304,7 +304,7 @@ pub fn apply_dram_rgb(
     mode: DramRgbMode,
     rgb1: [u8; 3],
     rgb2: [u8; 3],
-    speed_0_2: u8,
+    _speed_0_2: u8,
 ) -> HalResult<usize> {
     let _mutex = GlobalMutexGuard::acquire(MUTEX_SMBUS, SMBUS_MUTEX_TIMEOUT_MS)?;
     let pio = PawnIoHandle::open()?;
@@ -322,7 +322,6 @@ pub fn apply_dram_rgb(
         DramRgbMode::Static => (DramRgbMode::Static as u8, rgb1, rgb1),
         _ => (mode as u8, rgb1, rgb2),
     };
-    let speed = speed_0_2.min(2);
 
     let mut updated = 0usize;
     let mut last_err: Option<HalError> = None;
@@ -333,12 +332,12 @@ pub fn apply_dram_rgb(
         let mut dimm_res = Ok(());
         for attempt in 0..2 {
             dimm_res = (|| -> HalResult<()> {
-                let (reg_direct, reg_mode, reg_speed, reg_color_base, reg_apply) =
+                let (reg_direct, reg_mode, reg_direction, reg_color_base, reg_apply) =
                     dimm.kind.registers();
 
                 ene_write_byte(&pio, dimm.ene_addr7, reg_direct, 0x00)?;
                 ene_write_byte(&pio, dimm.ene_addr7, reg_mode, style)?;
-                ene_write_byte(&pio, dimm.ene_addr7, reg_speed, speed)?;
+                ene_write_byte(&pio, dimm.ene_addr7, reg_direction, 0x00)?;
 
                 for led_idx in 0..ENE_LED_COUNT {
                     let color = if led_idx % 2 == 0 { c1 } else { c2 };

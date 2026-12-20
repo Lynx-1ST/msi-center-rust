@@ -585,6 +585,19 @@ fn handle_request(state: &Arc<Mutex<ServiceState>>, req: ServiceRequest) -> Serv
             let report = mystic_light::apply_config(&cfg);
             ServiceResponse::ok_json(&report)
         }
+        ServiceRequest::ApplyMysticLightTarget { config, target } => {
+            let mut guard = match state.lock() {
+                Ok(g) => g,
+                Err(_) => return ServiceResponse::err("service state lock poisoned"),
+            };
+            if let Err(err) = save_mystic_light_config(&guard.config_dir, &config) {
+                return ServiceResponse::err(err);
+            }
+            guard.mystic_light = config.clone();
+            drop(guard);
+            let report = mystic_light::apply_target(&config, Some(target));
+            ServiceResponse::ok_json(&report)
+        }
         ServiceRequest::SetMasterLed(on) => {
             let cfg = {
                 let mut guard = match state.lock() {
@@ -755,7 +768,7 @@ fn handle_pipe_client(pipe: OwnedPipeHandle, state: &Arc<Mutex<ServiceState>>) {
 }
 
 fn apply_saved_startup_configs(state: &Arc<Mutex<ServiceState>>) {
-    let (profile, snap, ml_cfg) = {
+    let (config_dir, profile, snap, ml_cfg) = {
         let guard = match state.lock() {
             Ok(g) => g,
             Err(_) => return,
@@ -765,6 +778,7 @@ fn apply_saved_startup_configs(state: &Arc<Mutex<ServiceState>>) {
             .active_profile
             .min(guard.cooling.profiles.len().saturating_sub(1));
         (
+            guard.config_dir.clone(),
             guard.cooling.profiles[idx].clone(),
             guard.cached_monitor.clone(),
             guard.mystic_light.clone(),
@@ -786,9 +800,11 @@ fn apply_saved_startup_configs(state: &Arc<Mutex<ServiceState>>) {
         }
     }
 
-    let ml_report = mystic_light::apply_config(&ml_cfg);
-    if !ml_report.all_ok() {
-        eprintln!("warning: startup Mystic Light apply partial: {ml_report:?}");
+    if ipc::has_saved_mystic_light_config(&config_dir) {
+        let ml_report = mystic_light::apply_config(&ml_cfg);
+        if !ml_report.all_ok() {
+            eprintln!("warning: startup Mystic Light apply partial: {ml_report:?}");
+        }
     }
 }
 

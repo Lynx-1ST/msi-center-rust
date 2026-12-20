@@ -132,6 +132,7 @@ pub struct RgbProbeSnapshot {
     pub gpu_error: Option<String>,
     pub dram: Vec<DramDimmInfo>,
     pub dram_error: Option<String>,
+    pub conflicts: Vec<String>,
 }
 
 /// Set a single NCT6687D fan channel (`0..7`) to manual duty (`0..=100%`).
@@ -193,6 +194,8 @@ pub fn probe_rgb_devices() -> RgbProbeSnapshot {
         Err(err) => (Vec::new(), Some(format_hal_error(&err))),
     };
 
+    let conflicts = msi_hal::privilege::detect_conflicting_rgb_processes();
+
     RgbProbeSnapshot {
         mb,
         mb_error,
@@ -200,5 +203,6 @@ pub fn probe_rgb_devices() -> RgbProbeSnapshot {
         gpu_error,
         dram,
         dram_error,
+        conflicts,
     }
 }

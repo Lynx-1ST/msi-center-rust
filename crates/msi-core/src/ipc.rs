@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::cooling::CoolingConfig;
-use crate::mystic_light::MysticLightConfig;
+use crate::mystic_light::{MysticLightConfig, RgbTarget};
 
 /// Windows Named Pipe endpoint shared between `msi-service` and clients.
 pub const PIPE_NAME: &str = r"\\.\pipe\MsiCenterRust";
@@ -34,6 +34,10 @@ pub enum ServiceRequest {
     GetMysticLightConfig,
     SaveMysticLightConfig(MysticLightConfig),
     ApplyMysticLightConfig(MysticLightConfig),
+    ApplyMysticLightTarget {
+        config: MysticLightConfig,
+        target: RgbTarget,
+    },
     SetMasterLed(bool),
     ProbeRgb,
 }
@@ -168,6 +172,11 @@ pub fn save_cooling_config(dir: &Path, cfg: &CoolingConfig) -> Result<(), String
         .map_err(|err| format!("failed to write cooling config {}: {err}", path.display()))
 }
 
+/// Returns `true` if `dir/mystic_light.json` has been explicitly saved on disk.
+pub fn has_saved_mystic_light_config(dir: &Path) -> bool {
+    dir.join(MYSTIC_LIGHT_CONFIG_FILE).exists()
+}
+
 /// Loads [`MysticLightConfig`] from `dir/mystic_light.json`, falling back to
 /// [`MysticLightConfig::default`] if the file does not exist or cannot be parsed.
 pub fn load_mystic_light_config(dir: &Path) -> MysticLightConfig {
@@ -242,7 +251,11 @@ mod tests {
             ServiceRequest::SetGpuCoolerBoost(true),
             ServiceRequest::GetMysticLightConfig,
             ServiceRequest::SaveMysticLightConfig(mystic.clone()),
-            ServiceRequest::ApplyMysticLightConfig(mystic),
+            ServiceRequest::ApplyMysticLightConfig(mystic.clone()),
+            ServiceRequest::ApplyMysticLightTarget {
+                config: mystic,
+                target: RgbTarget::Gpu,
+            },
             ServiceRequest::SetMasterLed(false),
             ServiceRequest::ProbeRgb,
         ];
