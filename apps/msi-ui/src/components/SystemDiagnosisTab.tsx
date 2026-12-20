@@ -171,10 +171,16 @@ export function SystemDiagnosisTab() {
           </button>
         </div>
 
-        {(diag?.checker_error || statusMsg) && (
+        {diag?.checker_error && (
           <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-2 text-xs text-amber-200 flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-            <span>{diag?.checker_error ?? statusMsg}</span>
+            <span>{diag.checker_error}</span>
+          </div>
+        )}
+        {statusMsg && (
+          <div className="bg-indigo-500/10 border border-indigo-500/30 rounded-xl px-3.5 py-2 text-xs text-indigo-200 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-indigo-400 shrink-0" />
+            <span>{statusMsg}</span>
           </div>
         )}
 

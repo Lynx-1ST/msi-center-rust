@@ -169,14 +169,20 @@ export function MysticLightTab() {
   const [target, setTarget] = useState<DeviceTarget>("mb");
   const [applying, setApplying] = useState(false);
   const [report, setReport] = useState<ApplyRgbReport | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
-    const [cfg, probed] = await Promise.all([
-      api.getMysticLightConfig(),
-      api.probeRgb(),
-    ]);
-    setConfig(cfg);
-    setProbe(probed);
+    setErrorMsg(null);
+    try {
+      const [cfg, probed] = await Promise.all([
+        api.getMysticLightConfig(),
+        api.probeRgb(),
+      ]);
+      setConfig(cfg);
+      setProbe(probed);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   }, []);
 
   useEffect(() => {
@@ -185,8 +191,21 @@ export function MysticLightTab() {
 
   if (!config) {
     return (
-      <div className="bg-[#1a1d26] border border-[#262b38] rounded-2xl p-8 text-center text-sm text-slate-400">
-        Loading Mystic Light configuration...
+      <div className="bg-[#1a1d26] border border-[#262b38] rounded-2xl p-8 text-center text-sm text-slate-400 space-y-3">
+        <div>
+          {errorMsg
+            ? `Failed to load Mystic Light configuration: ${errorMsg}`
+            : "Loading Mystic Light configuration..."}
+        </div>
+        {errorMsg && (
+          <button
+            type="button"
+            onClick={() => void loadAll()}
+            className="px-3.5 py-1.5 rounded-xl bg-[#12141a] border border-[#262b38] text-xs text-slate-200 hover:text-white cursor-pointer"
+          >
+            Retry
+          </button>
+        )}
       </div>
     );
   }
@@ -212,16 +231,25 @@ export function MysticLightTab() {
 
   const handleToggleMaster = async () => {
     const nextOn = !config.master_on;
+    setErrorMsg(null);
     setConfig((prev) => (prev ? { ...prev, master_on: nextOn } : prev));
-    await api.setMasterLed(nextOn);
+    try {
+      const res = await api.setMasterLed(nextOn);
+      setReport(res);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleApply = async () => {
     setApplying(true);
+    setErrorMsg(null);
     try {
       await api.saveMysticLightConfig(config);
       const res = await api.applyMysticLightConfig(config);
       setReport(res);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setApplying(false);
     }
@@ -231,6 +259,18 @@ export function MysticLightTab() {
 
   return (
     <div className="space-y-4">
+      {errorMsg && (
+        <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-2.5 text-xs text-amber-200 flex items-center justify-between gap-2">
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            className="text-amber-300 hover:text-white cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       {/* Top Bar: Master On/Off, Profiles, Sync All */}
       <div className="bg-[#1a1d26] border border-[#262b38] rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
@@ -273,9 +313,19 @@ export function MysticLightTab() {
           <button
             type="button"
             onClick={() =>
-              setConfig((prev) =>
-                prev ? { ...prev, sync_all: !prev.sync_all } : prev
-              )
+              setConfig((prev) => {
+                if (!prev) return prev;
+                const next = structuredClone(prev);
+                next.sync_all = !next.sync_all;
+                if (next.sync_all) {
+                  const p = next.profiles[next.active_profile];
+                  const source = structuredClone(p[target]);
+                  p.mb = structuredClone(source);
+                  p.gpu = structuredClone(source);
+                  p.dram = structuredClone(source);
+                }
+                return next;
+              })
             }
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border cursor-pointer ${
               config.sync_all

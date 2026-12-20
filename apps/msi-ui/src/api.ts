@@ -252,8 +252,11 @@ export const api = {
       running: false,
       elevated: false,
       mode: "Browser Preview (Mock)",
-      version: "0.1.0",
+      version: "0.1.2",
     })),
+
+  startElevatedService: (): Promise<void> =>
+    callCommand("start_elevated_service", {}, () => undefined),
 
   getMonitor: (): Promise<HardwareSnapshot> =>
     callCommand("get_monitor", undefined, getMockMonitor),
@@ -339,9 +342,14 @@ export const api = {
       };
     }),
 
-  setMasterLed: (on: boolean): Promise<void> =>
+  setMasterLed: (on: boolean): Promise<ApplyRgbReport> =>
     callCommand("set_master_led", { enable: on }, () => {
       mockMysticConfig.master_on = on;
+      return {
+        motherboard: { Ok: null },
+        gpu: { Ok: null },
+        dram: { Ok: null },
+      };
     }),
 
   probeRgb: (): Promise<RgbProbeSnapshot> =>

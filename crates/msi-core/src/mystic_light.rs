@@ -296,7 +296,7 @@ pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
             1,
             0,
         ));
-        let dram = map_hal_res(apply_dram_rgb(DramRgbMode::Off, [0, 0, 0], [0, 0, 0]));
+        let dram = map_hal_res(apply_dram_rgb(DramRgbMode::Off, [0, 0, 0], [0, 0, 0], 0));
         return ApplyRgbReport {
             motherboard,
             gpu,
@@ -324,7 +324,7 @@ pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
             mb_cfg.rgb2,
             scale_mb_brightness(mb_cfg.brightness),
             speed_level(mb_cfg.speed),
-            false,
+            true,
         )
     }));
 
@@ -332,7 +332,7 @@ pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
         gpu_cfg.style.into(),
         gpu_cfg.rgb1,
         gpu_cfg.rgb2,
-        [0, 0, 0],
+        gpu_cfg.rgb2,
         scale_gpu_brightness(gpu_cfg.brightness),
         scale_gpu_speed(gpu_cfg.speed),
         gpu_color_mode(gpu_cfg.style),
@@ -348,6 +348,7 @@ pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
         dram_cfg.style.into(),
         dram_rgb1,
         dram_rgb2,
+        speed_level(dram_cfg.speed),
     ));
 
     ApplyRgbReport {

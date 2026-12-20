@@ -16,8 +16,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows_sys::Win32::Devices::Properties::DEVPROPKEY;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW,
@@ -276,7 +275,8 @@ pub fn read_system_checker() -> HalResult<SystemCheckerSnapshot> {
         0
     };
 
-    let disk_usage_pct = read_pdh_disk_usage_pct()?;
+    let disk_usage_pct = read_system_disk_capacity_pct()
+        .or_else(|_| read_pdh_disk_usage_pct())?;
 
     Ok(SystemCheckerSnapshot {
         disk_usage_pct,
@@ -284,6 +284,35 @@ pub fn read_system_checker() -> HalResult<SystemCheckerSnapshot> {
         total_memory_mb,
         available_memory_mb,
     })
+}
+
+fn read_system_disk_capacity_pct() -> HalResult<u8> {
+    let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| String::from("C:"));
+    let root = format!("{}\\", sys_drive.trim_end_matches('\\'));
+    let root_wide = to_wide_null(&root);
+    let mut free_avail: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+    // SAFETY: `root_wide` is NUL-terminated UTF-16 and output pointers are valid stack `u64`s.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            root_wide.as_ptr(),
+            &mut free_avail,
+            &mut total_bytes,
+            &mut total_free,
+        )
+    };
+    if ok == 0 {
+        return Err(last_win32_error("GetDiskFreeSpaceExW"));
+    }
+    if total_bytes == 0 {
+        return Ok(0);
+    }
+    let used = total_bytes.saturating_sub(free_avail);
+    let pct = ((used as f64 / total_bytes as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    Ok(pct)
 }
 
 fn read_pdh_disk_usage_pct() -> HalResult<u8> {
@@ -395,6 +424,7 @@ fn query_process_working_set(handle: HANDLE) -> Option<u64> {
 pub fn free_up_memory() -> HalResult<MemoryCleanupResult> {
     let pids = enum_process_ids()?;
     let mut before_bytes: u64 = 0;
+    let mut after_bytes: u64 = 0;
     let mut trimmed_processes: usize = 0;
 
     for pid in pids {
@@ -412,30 +442,17 @@ pub fn free_up_memory() -> HalResult<MemoryCleanupResult> {
         let Some(guard) = HandleGuard::new(handle) else {
             continue;
         };
-        if let Some(ws) = query_process_working_set(guard.as_raw()) {
-            before_bytes = before_bytes.saturating_add(ws);
-        }
+        let ws_before = query_process_working_set(guard.as_raw()).unwrap_or(0);
+        before_bytes = before_bytes.saturating_add(ws_before);
+
         // SAFETY: `guard.as_raw()` is an open handle with `PROCESS_SET_QUOTA`.
         let empty_ok = unsafe { K32EmptyWorkingSet(guard.as_raw()) };
         if empty_ok != 0 {
             trimmed_processes += 1;
         }
-    }
 
-    let pids_after = enum_process_ids()?;
-    let mut after_bytes: u64 = 0;
-    for pid in pids_after {
-        if pid == 0 {
-            continue;
-        }
-        // SAFETY: `OpenProcess` is called with `PROCESS_QUERY_LIMITED_INFORMATION`.
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        let Some(guard) = HandleGuard::new(handle) else {
-            continue;
-        };
-        if let Some(ws) = query_process_working_set(guard.as_raw()) {
-            after_bytes = after_bytes.saturating_add(ws);
-        }
+        let ws_after = query_process_working_set(guard.as_raw()).unwrap_or(ws_before);
+        after_bytes = after_bytes.saturating_add(ws_after);
     }
 
     let before_mb = before_bytes as f64 / 1_000_000.0;
@@ -838,12 +855,7 @@ fn map_disks_to_parent_controllers() -> HashMap<u32, String> {
             )
         };
         if enum_ok == 0 {
-            // SAFETY: `GetLastError` reads the thread's last error.
-            if unsafe { GetLastError() } == ERROR_NO_MORE_ITEMS {
-                break;
-            }
-            index += 1;
-            continue;
+            break;
         }
         index += 1;
 
@@ -859,20 +871,18 @@ fn map_disks_to_parent_controllers() -> HashMap<u32, String> {
                 ptr::null_mut(),
             );
         }
-        // SAFETY: `GetLastError` reads the thread's last error.
-        if required_size == 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
-            continue;
-        }
-
-        let mut detail_buf = vec![0u8; required_size as usize];
         #[cfg(target_pointer_width = "64")]
         let cb_size = 8u32;
         #[cfg(target_pointer_width = "32")]
         let cb_size = 6u32;
-        // SAFETY: `detail_buf` has at least `required_size` bytes (>= 8) to hold `cbSize`.
-        unsafe {
-            (*detail_buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>()).cbSize = cb_size;
+        // SAFETY: `GetLastError` reads the thread's last error.
+        if required_size < cb_size || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            continue;
         }
+
+        // Allocate `u32` words so `detail_buf` is guaranteed 4-byte aligned for `SP_DEVICE_INTERFACE_DETAIL_DATA_W`.
+        let mut detail_buf = vec![0u32; (required_size as usize).div_ceil(4)];
+        detail_buf[0] = cb_size;
 
         let mut dev_info_data = SP_DEVINFO_DATA {
             cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
@@ -880,7 +890,7 @@ fn map_disks_to_parent_controllers() -> HashMap<u32, String> {
             DevInst: 0,
             Reserved: 0,
         };
-        // SAFETY: `detail_buf` is sized to `required_size` and `dev_info_data.cbSize` is initialized.
+        // SAFETY: `detail_buf` is 4-byte aligned, sized to >= `required_size`, and `dev_info_data.cbSize` is initialized.
         let detail_ok = unsafe {
             SetupDiGetDeviceInterfaceDetailW(
                 dev_set.as_raw(),
@@ -895,8 +905,8 @@ fn map_disks_to_parent_controllers() -> HashMap<u32, String> {
             continue;
         }
 
-        // `DevicePath` starts at offset 4 (`u32 cbSize`).
-        let path_u16_ptr = detail_buf[4..].as_ptr().cast::<u16>();
+        // `DevicePath` starts at byte offset 4 (`u32 cbSize`, i.e. `detail_buf[1..]`).
+        let path_u16_ptr = detail_buf[1..].as_ptr().cast::<u16>();
         // SAFETY: `detail_buf` holds a NUL-terminated UTF-16 `DevicePath` starting at byte offset 4.
         let disk_handle = unsafe {
             CreateFileW(

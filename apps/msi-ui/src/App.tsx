@@ -52,6 +52,7 @@ const NAV_ITEMS: NavItem[] = [
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>("monitoring");
   const [serviceStatus, setServiceStatus] = useState<ServiceStatus | null>(null);
+  const [startingService, setStartingService] = useState(false);
 
   useEffect(() => {
     let mounted = true;
@@ -70,6 +71,25 @@ export default function App() {
       window.clearInterval(timer);
     };
   }, []);
+
+  const handleStartService = async () => {
+    setStartingService(true);
+    try {
+      await api.startElevatedService();
+      window.setTimeout(async () => {
+        try {
+          const status = await api.getServiceStatus();
+          setServiceStatus(status);
+        } catch {
+          // Ignore poll error
+        } finally {
+          setStartingService(false);
+        }
+      }, 1200);
+    } catch {
+      setStartingService(false);
+    }
+  };
 
   const tauriMode = isTauriRuntime();
 
@@ -156,6 +176,17 @@ export default function App() {
               )}
               <span>{serviceStatus.elevated ? "Admin" : "Standard"}</span>
             </div>
+          )}
+          {tauriMode && serviceStatus && (!serviceStatus.running || !serviceStatus.elevated) && (
+            <button
+              type="button"
+              onClick={handleStartService}
+              disabled={startingService}
+              className="px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-200 hover:bg-rose-500/25 disabled:opacity-50 text-[11px] font-medium cursor-pointer transition"
+              title="Launch msi-service.exe as Administrator"
+            >
+              {startingService ? "Starting..." : "Start Service (Admin)"}
+            </button>
           )}
         </div>
       </header>

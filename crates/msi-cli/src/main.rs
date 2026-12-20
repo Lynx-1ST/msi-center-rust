@@ -555,7 +555,7 @@ fn main() -> ExitCode {
                     }
                     None => [255, 0, 0],
                 };
-                match apply_dram_rgb(style.into(), rgb, [0, 0, 0]) {
+                match apply_dram_rgb(style.into(), rgb, rgb, 1) {
                     Ok(cnt) => {
                         println!("Applied DRAM RGB {:?} to {cnt} DIMM(s)", style);
                         ExitCode::SUCCESS

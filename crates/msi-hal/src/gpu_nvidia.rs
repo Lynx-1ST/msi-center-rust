@@ -68,10 +68,10 @@ const NV5000_I2C_SPEED: u32 = 0xffff;
 const NV5000_I2C_SPEED_KHZ: u32 = 6;
 
 const FAN_INFO_COUNT_OFFSET: usize = 0x08;
-const FAN_INFO_ENTRIES_OFFSET: usize = 0x0c;
+const FAN_INFO_ENTRIES_OFFSET: usize = 0x2c;
 const FAN_INFO_ENTRY_STRIDE: usize = 0x30;
 
-const FAN_STATUS_COUNT_OFFSET: usize = 0x08;
+const FAN_STATUS_COUNT_OFFSET: usize = 0x04;
 const FAN_STATUS_ENTRIES_OFFSET: usize = 0x28;
 const FAN_STATUS_ENTRY_STRIDE: usize = 0x34;
 
@@ -479,13 +479,40 @@ impl NvApiSession {
         write_u32_le(&mut info_buf, 0, NVAPI_FAN_COOLERS_INFO_VER_V1);
         // SAFETY: `gpu` is valid and `info_buf` has size `0x62c` with version `0x1062c`.
         let status = unsafe { get_info(gpu, info_buf.as_mut_ptr()) };
+        if status == NVAPI_OK {
+            let ids = parse_fan_coolers_info(&info_buf);
+            if !ids.is_empty() {
+                return Ok(ids);
+            }
+        }
+
+        // Fallback to cooler IDs reported by GetStatus if GetInfo returned none.
+        if let Ok(get_status) = self.resolve::<NvapiGpuStructQueryFn>(
+            NVAPI_ID_GPU_CLIENT_FAN_COOLERS_GET_STATUS,
+            "NvAPI_GPU_ClientFanCoolersGetStatus",
+        ) {
+            let mut status_buf = vec![0u8; NVAPI_FAN_COOLERS_STATUS_SIZE];
+            write_u32_le(&mut status_buf, 0, NVAPI_FAN_COOLERS_STATUS_VER_V1);
+            // SAFETY: `gpu` is valid and `status_buf` has size `0x6a8` with version `0x106a8`.
+            if unsafe { get_status(gpu, status_buf.as_mut_ptr()) } == NVAPI_OK {
+                let ids: Vec<u32> = parse_fan_coolers_status(&status_buf, 0)
+                    .into_iter()
+                    .map(|(id, _, _)| id)
+                    .filter(|&id| id != 0)
+                    .collect();
+                if !ids.is_empty() {
+                    return Ok(ids);
+                }
+            }
+        }
+
         if status != NVAPI_OK {
             return Err(HalError::NvApi {
                 code: status,
                 context: "NvAPI_GPU_ClientFanCoolersGetInfo failed".to_string(),
             });
         }
-        Ok(parse_fan_coolers_info(&info_buf))
+        Ok(vec![1, 2])
     }
 
     fn set_fan_coolers_control(&self, gpu: *mut c_void, buf: &mut [u8], op: &str) -> HalResult<()> {
@@ -791,6 +818,17 @@ pub fn set_gpu_fan_duty(cooler_id: u32, duty_pct: u8) -> HalResult<()> {
     nvapi.set_fan_coolers_control(gpu, &mut buf, "manual duty")
 }
 
+/// Sets a uniform manual fan duty percentage (`0..=100`) across all discovered GPU fan coolers.
+pub fn set_gpu_all_fans_duty(duty_pct: u8) -> HalResult<()> {
+    let nvapi = NvApiSession::open()?;
+    let gpu = nvapi.first_physical_gpu()?;
+    let ids = nvapi.fan_cooler_ids(gpu)?;
+    let duty = duty_pct.min(100);
+    let pairs: Vec<(u32, u8)> = ids.into_iter().map(|id| (id, duty)).collect();
+    let mut buf = build_fan_duty_buf(&pairs);
+    nvapi.set_fan_coolers_control(gpu, &mut buf, "manual duty all")
+}
+
 /// Enables Cooler Boost (100% on all fans) or restores VBIOS Zero Frozr auto.
 pub fn set_gpu_cooler_boost(enable: bool) -> HalResult<()> {
     if !enable {
@@ -926,7 +964,11 @@ pub(crate) fn encode_nv5000_brightness(brightness_1_5: u8) -> u8 {
 
 #[inline]
 pub(crate) fn encode_nv5000_speed(speed_1_3: u8) -> u8 {
-    4 - speed_1_3.clamp(1, 3)
+    if (2..=3).contains(&speed_1_3) {
+        4 - speed_1_3
+    } else {
+        4
+    }
 }
 
 fn parse_c_string(buf: &[u8]) -> String {
@@ -1017,7 +1059,9 @@ pub(crate) fn parse_fan_coolers_info(buf: &[u8]) -> Vec<u32> {
     let n = (count as usize).min(max_entries);
     let mut ids = Vec::with_capacity(n);
     for i in 0..n {
-        if let Some(id) = read_u32_le(buf, FAN_INFO_ENTRIES_OFFSET + i * FAN_INFO_ENTRY_STRIDE) {
+        if let Some(id) = read_u32_le(buf, FAN_INFO_ENTRIES_OFFSET + i * FAN_INFO_ENTRY_STRIDE)
+            && id != 0
+        {
             ids.push(id);
         }
     }
@@ -1240,11 +1284,11 @@ mod tests {
         assert_eq!(encode_nv5000_brightness(3), 60);
         assert_eq!(encode_nv5000_brightness(5), 100);
         assert_eq!(encode_nv5000_brightness(9), 100);
-        assert_eq!(encode_nv5000_speed(0), 3);
-        assert_eq!(encode_nv5000_speed(1), 3);
+        assert_eq!(encode_nv5000_speed(0), 4);
+        assert_eq!(encode_nv5000_speed(1), 4);
         assert_eq!(encode_nv5000_speed(2), 2);
         assert_eq!(encode_nv5000_speed(3), 1);
-        assert_eq!(encode_nv5000_speed(7), 1);
+        assert_eq!(encode_nv5000_speed(7), 4);
     }
 
     #[test]

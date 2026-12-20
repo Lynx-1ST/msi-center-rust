@@ -18,7 +18,6 @@ import type {
   CoolingProfile,
   FanControlMode,
   FanCurvePoint,
-  FrozrAiMode,
   HardwareSnapshot,
   SmartFanCurve,
 } from "../types";
@@ -364,25 +363,45 @@ export function CoolingWizardTab() {
     return () => window.clearInterval(id);
   }, [loadInitial]);
 
-  // Cooler Boost 30s countdown timer
+  const coolerBoostActive = coolerBoostRemaining > 0;
+
+  // Cooler Boost 30s countdown timer (single interval while active)
   useEffect(() => {
-    if (coolerBoostRemaining <= 0) return;
+    if (!coolerBoostActive) return;
     const timer = window.setInterval(() => {
       setCoolerBoostRemaining((prev) => {
         if (prev <= 1) {
-          void api.setGpuCoolerBoost(false);
+          void api.setGpuCoolerBoost(false).catch((err) => {
+            setStatusBanner(err instanceof Error ? err.message : String(err));
+          });
           return 0;
         }
         return prev - 1;
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [coolerBoostRemaining]);
+  }, [coolerBoostActive]);
 
   if (!config) {
     return (
-      <div className="bg-[#1a1d26] border border-[#262b38] rounded-2xl p-8 text-center text-sm text-slate-400">
-        Loading Cooling Wizard configuration...
+      <div className="bg-[#1a1d26] border border-[#262b38] rounded-2xl p-8 text-center text-sm text-slate-400 space-y-3">
+        <div>
+          {statusBanner
+            ? `Failed to load Cooling Wizard configuration: ${statusBanner}`
+            : "Loading Cooling Wizard configuration..."}
+        </div>
+        {statusBanner && (
+          <button
+            type="button"
+            onClick={() => {
+              setStatusBanner(null);
+              void loadInitial();
+            }}
+            className="px-3.5 py-1.5 rounded-xl bg-[#12141a] border border-[#262b38] text-xs text-slate-200 hover:text-white cursor-pointer"
+          >
+            Retry
+          </button>
+        )}
       </div>
     );
   }
@@ -411,11 +430,15 @@ export function CoolingWizardTab() {
   };
 
   const handleBiosMode = async () => {
-    updateActiveProfile((p) => ({
-      ...p,
-      fans: p.fans.map(() => "Bios"),
-    }));
+    const next = structuredClone(config);
+    next.profiles[activeIdx] = {
+      ...next.profiles[activeIdx],
+      fans: next.profiles[activeIdx].fans.map(() => "Bios" as const),
+      frozr_ai: "Off",
+    };
+    setConfig(next);
     try {
+      await api.applyCoolingConfig(next);
       await api.restoreBiosFans();
       setStatusBanner("Restored all 8 motherboard fans to BIOS automatic control.");
     } catch (err) {
@@ -451,11 +474,29 @@ export function CoolingWizardTab() {
     reader.onload = async () => {
       try {
         const parsed = JSON.parse(String(reader.result)) as CoolingConfig;
-        if (Array.isArray(parsed.profiles) && parsed.profiles.length === 5) {
-          setConfig(parsed);
-          await api.saveCoolingConfig(parsed);
-          setStatusBanner("Imported cooling profiles.");
+        const valid =
+          parsed &&
+          typeof parsed.active_profile === "number" &&
+          parsed.active_profile >= 0 &&
+          parsed.active_profile < 5 &&
+          Array.isArray(parsed.profiles) &&
+          parsed.profiles.length === 5 &&
+          parsed.profiles.every(
+            (p) =>
+              p &&
+              typeof p.name === "string" &&
+              Array.isArray(p.fans) &&
+              p.fans.length === 8
+          );
+        if (!valid) {
+          setStatusBanner(
+            "Import failed: invalid cooling profile JSON (expected 5 profiles with 8 fans each)."
+          );
+          return;
         }
+        await api.saveCoolingConfig(parsed);
+        setConfig(parsed);
+        setStatusBanner("Imported cooling profiles.");
       } catch (err) {
         setStatusBanner(
           `Import failed: ${err instanceof Error ? err.message : String(err)}`
@@ -472,35 +513,46 @@ export function CoolingWizardTab() {
   };
 
   const handleToggleCoolerBoost = async () => {
-    if (coolerBoostRemaining > 0) {
-      setCoolerBoostRemaining(0);
-      await api.setGpuCoolerBoost(false);
-    } else {
-      const secs = profile.gpu.cooler_boost_secs || 30;
-      setCoolerBoostRemaining(secs);
-      await api.setGpuCoolerBoost(true);
+    try {
+      if (coolerBoostRemaining > 0) {
+        await api.setGpuCoolerBoost(false);
+        setCoolerBoostRemaining(0);
+      } else {
+        const secs = profile.gpu.cooler_boost_secs || 30;
+        await api.setGpuCoolerBoost(true);
+        setCoolerBoostRemaining(secs);
+      }
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleFrozrMode = (mode: "Off" | "Performance" | "Silent" | "Customize") => {
-    const nextMode: FrozrAiMode =
-      mode === "Customize"
-        ? {
-            Customize: {
-              cpu_curve: [
-                { temp_c: 65, duty_pct: 40 },
-                { temp_c: 80, duty_pct: 65 },
-                { temp_c: 90, duty_pct: 100 },
-              ],
-              gpu_curve: [
-                { temp_c: 60, duty_pct: 45 },
-                { temp_c: 70, duty_pct: 65 },
-                { temp_c: 80, duty_pct: 90 },
-              ],
-            },
-          }
-        : mode;
-    updateActiveProfile((p) => ({ ...p, frozr_ai: nextMode }));
+    updateActiveProfile((p) => {
+      if (mode !== "Customize") {
+        return { ...p, frozr_ai: mode };
+      }
+      if (typeof p.frozr_ai === "object" && "Customize" in p.frozr_ai) {
+        return p;
+      }
+      return {
+        ...p,
+        frozr_ai: {
+          Customize: {
+            cpu_curve: [
+              { temp_c: 65, duty_pct: 40 },
+              { temp_c: 80, duty_pct: 65 },
+              { temp_c: 90, duty_pct: 100 },
+            ],
+            gpu_curve: [
+              { temp_c: 60, duty_pct: 45 },
+              { temp_c: 70, duty_pct: 65 },
+              { temp_c: 80, duty_pct: 90 },
+            ],
+          },
+        },
+      };
+    });
   };
 
   const frozrKind =
@@ -872,18 +924,19 @@ export function CoolingWizardTab() {
             "Customize" in profile.frozr_ai && (
               <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
                 {(["cpu_curve", "gpu_curve"] as const).map((key) => {
-                  const pts = (
+                  const customObj = (
                     profile.frozr_ai as {
                       Customize: {
                         cpu_curve: FanCurvePoint[];
                         gpu_curve: FanCurvePoint[];
                       };
                     }
-                  ).Customize[key];
+                  ).Customize;
+                  const pts = customObj[key];
                   return (
                     <div
                       key={key}
-                      className="bg-[#12141a] border border-[#262b38] rounded-xl p-2 space-y-1"
+                      className="bg-[#12141a] border border-[#262b38] rounded-xl p-2 space-y-1.5"
                     >
                       <span className="text-slate-300 font-medium uppercase">
                         {key === "cpu_curve" ? "CPU Curve" : "GPU Curve"}
@@ -891,10 +944,68 @@ export function CoolingWizardTab() {
                       {pts.map((pt, i) => (
                         <div
                           key={i}
-                          className="flex items-center justify-between text-slate-400 tabular-nums"
+                          className="flex items-center justify-between gap-1.5 text-slate-300 tabular-nums"
                         >
-                          <span>{pt.temp_c}°C</span>
-                          <span>{pt.duty_pct}%</span>
+                          <label className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min={20}
+                              max={110}
+                              value={pt.temp_c}
+                              onChange={(e) => {
+                                const val = Math.max(20, Math.min(110, Number(e.target.value) || 20));
+                                updateActiveProfile((p) => {
+                                  if (typeof p.frozr_ai !== "object" || !("Customize" in p.frozr_ai)) {
+                                    return p;
+                                  }
+                                  const nextCurve = p.frozr_ai.Customize[key].map((item, idx2) =>
+                                    idx2 === i ? { ...item, temp_c: val } : item
+                                  );
+                                  return {
+                                    ...p,
+                                    frozr_ai: {
+                                      Customize: {
+                                        ...p.frozr_ai.Customize,
+                                        [key]: nextCurve,
+                                      },
+                                    },
+                                  };
+                                });
+                              }}
+                              className="w-11 px-1 py-0.5 rounded bg-[#1a1d26] border border-[#262b38] text-right text-white outline-none"
+                            />
+                            <span className="text-slate-500">°C</span>
+                          </label>
+                          <label className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min={0}
+                              max={100}
+                              value={pt.duty_pct}
+                              onChange={(e) => {
+                                const val = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                                updateActiveProfile((p) => {
+                                  if (typeof p.frozr_ai !== "object" || !("Customize" in p.frozr_ai)) {
+                                    return p;
+                                  }
+                                  const nextCurve = p.frozr_ai.Customize[key].map((item, idx2) =>
+                                    idx2 === i ? { ...item, duty_pct: val } : item
+                                  );
+                                  return {
+                                    ...p,
+                                    frozr_ai: {
+                                      Customize: {
+                                        ...p.frozr_ai.Customize,
+                                        [key]: nextCurve,
+                                      },
+                                    },
+                                  };
+                                });
+                              }}
+                              className="w-11 px-1 py-0.5 rounded bg-[#1a1d26] border border-[#262b38] text-right text-white outline-none"
+                            />
+                            <span className="text-slate-500">%</span>
+                          </label>
                         </div>
                       ))}
                     </div>
@@ -997,27 +1108,40 @@ export function CoolingWizardTab() {
       </div>
 
       {/* Smart Fan Curve Modal */}
-      {modalFanIdx !== null && (
-        <FanCurveModal
-          fanName={FAN_LABELS[modalFanIdx]}
-          curve={
-            typeof profile.fans[modalFanIdx] === "object" &&
-            "Smart" in (profile.fans[modalFanIdx] as object)
-              ? (profile.fans[modalFanIdx] as { Smart: SmartFanCurve }).Smart
-              : DEFAULT_SMART_CURVE
-          }
-          liveTempC={monitor?.cpu?.temp_c ?? undefined}
-          onClose={() => setModalFanIdx(null)}
-          onSave={(newCurve) => {
-            updateActiveProfile((p) => {
-              const fans = [...p.fans];
-              fans[modalFanIdx] = { Smart: newCurve };
-              return { ...p, fans };
-            });
-            setModalFanIdx(null);
-          }}
-        />
-      )}
+      {modalFanIdx !== null && (() => {
+        const activeCurve =
+          typeof profile.fans[modalFanIdx] === "object" &&
+          "Smart" in (profile.fans[modalFanIdx] as object)
+            ? (profile.fans[modalFanIdx] as { Smart: SmartFanCurve }).Smart
+            : DEFAULT_SMART_CURVE;
+        const src = activeCurve.temp_source.toUpperCase();
+        const modalLiveTemp =
+          src === "GPU"
+            ? monitor?.gpu?.temp_c
+            : src === "MOS" || src === "VRM MOS"
+              ? monitor?.superio?.temps.find((t) => t.name.toUpperCase() === "VRM MOS")?.celsius
+              : src === "CHIPSET" || src === "PCH"
+                ? monitor?.superio?.temps.find((t) => t.name.toUpperCase() === "PCH")?.celsius
+                : src === "SYSTEM"
+                  ? monitor?.superio?.temps.find((t) => t.name.toUpperCase() === "SYSTEM")?.celsius
+                  : monitor?.cpu?.temp_c ?? undefined;
+        return (
+          <FanCurveModal
+            fanName={FAN_LABELS[modalFanIdx]}
+            curve={activeCurve}
+            liveTempC={modalLiveTemp ?? monitor?.cpu?.temp_c ?? undefined}
+            onClose={() => setModalFanIdx(null)}
+            onSave={(newCurve) => {
+              updateActiveProfile((p) => {
+                const fans = [...p.fans];
+                fans[modalFanIdx] = { Smart: newCurve };
+                return { ...p, fans };
+              });
+              setModalFanIdx(null);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

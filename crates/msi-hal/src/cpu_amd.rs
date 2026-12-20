@@ -282,19 +282,53 @@ fn read_msr(pio: &PawnIoHandle, msr: u64) -> HalResult<u64> {
         .ok_or_else(|| HalError::Other(format!("ioctl_read_msr({msr:#x}) returned no output")))
 }
 
+unsafe extern "system" {
+    fn GetCurrentThread() -> windows_sys::Win32::Foundation::HANDLE;
+    fn SetThreadAffinityMask(
+        hThread: windows_sys::Win32::Foundation::HANDLE,
+        dwThreadAffinityMask: usize,
+    ) -> usize;
+}
+
+struct ThreadAffinityGuard {
+    prev_mask: usize,
+}
+
+impl ThreadAffinityGuard {
+    fn pin_to_core0() -> Self {
+        // SAFETY: `GetCurrentThread` returns a pseudo-handle; mask `1` pins to logical CPU 0.
+        let prev_mask = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1) };
+        Self { prev_mask }
+    }
+}
+
+impl Drop for ThreadAffinityGuard {
+    fn drop(&mut self) {
+        if self.prev_mask != 0 {
+            // SAFETY: Restores the caller's original thread affinity mask.
+            unsafe {
+                SetThreadAffinityMask(GetCurrentThread(), self.prev_mask);
+            }
+        }
+    }
+}
+
 /// Read AMD Ryzen Tctl/Tdie temperature (°C) and effective clock (MHz) via PawnIO `AMDFamily17`.
 pub fn read_ryzen_pawnio() -> HalResult<(f32, f64)> {
     let pio = PawnIoHandle::open()?;
     pio.load_binary(MOD_AMD_FAMILY17)?;
-    let _guard = GlobalMutexGuard::acquire(MUTEX_PCI, PCI_MUTEX_TIMEOUT_MS)?;
 
-    let smn_out = pio.execute("ioctl_read_smn", &[SMN_THM_TCON_CUR_TMP], 1)?;
-    let smn_val = smn_out
-        .first()
-        .copied()
-        .ok_or_else(|| HalError::Other("ioctl_read_smn returned no output".into()))?;
-    let temp_c = decode_smn_tctl_c(smn_val as u32);
+    let temp_c = {
+        let _guard = GlobalMutexGuard::acquire(MUTEX_PCI, PCI_MUTEX_TIMEOUT_MS)?;
+        let smn_out = pio.execute("ioctl_read_smn", &[SMN_THM_TCON_CUR_TMP], 1)?;
+        let smn_val = smn_out
+            .first()
+            .copied()
+            .ok_or_else(|| HalError::Other("ioctl_read_smn returned no output".into()))?;
+        decode_smn_tctl_c(smn_val as u32)
+    };
 
+    let _affinity = ThreadAffinityGuard::pin_to_core0();
     let p0_msr = read_msr(&pio, MSR_P0_STATE)?;
     let p0_mhz = decode_p0_mhz(p0_msr);
 

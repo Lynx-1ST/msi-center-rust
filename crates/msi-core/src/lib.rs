@@ -157,9 +157,13 @@ pub fn set_gpu_zero_frozr(enable: bool) -> HalResult<()> {
     if enable {
         gpu_nvidia::set_gpu_zero_frozr_auto()
     } else {
-        gpu_nvidia::set_gpu_fan_duty(1, 40)?;
-        gpu_nvidia::set_gpu_fan_duty(2, 40)
+        gpu_nvidia::set_gpu_all_fans_duty(40)
     }
+}
+
+/// Set all NVIDIA GPU fans to a uniform manual duty (`0..=100%`).
+pub fn apply_gpu_fan_duty_all(duty_pct: u8) -> HalResult<()> {
+    gpu_nvidia::set_gpu_all_fans_duty(duty_pct)
 }
 
 /// Toggle NVIDIA GPU Cooler Boost (100% all fans vs VBIOS auto).

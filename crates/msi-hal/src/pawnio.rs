@@ -6,9 +6,13 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_ABANDONED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
@@ -168,16 +172,19 @@ impl PawnIoHandle {
         let mut iosb = IoStatusBlock::default();
         let mut handle: HANDLE = ptr::null_mut();
 
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+
         // SAFETY: `handle`, `oa`, `unicode_str`, `wide_null`, and `iosb` are valid on the stack
         // for the duration of `NtOpenFile`.
         let status = unsafe {
             nt_open_file(
                 &mut handle,
-                GENERIC_READ | GENERIC_WRITE,
+                SYNCHRONIZE | GENERIC_READ | GENERIC_WRITE,
                 &oa,
                 &mut iosb,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                0,
+                FILE_SYNCHRONOUS_IO_NONALERT,
             )
         };
 
@@ -321,12 +328,53 @@ pub struct GlobalMutexGuard {
     handle: HANDLE,
 }
 
+unsafe extern "system" {
+    fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> HANDLE;
+}
+
 impl GlobalMutexGuard {
     /// Open or create the named Win32 mutex and wait up to `timeout_ms` to acquire it.
     pub fn acquire(name: &str, timeout_ms: u32) -> HalResult<Self> {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const MUTEX_MODIFY_STATE: u32 = 0x0000_0001;
+        const MUTEX_SDDL: &str = "D:(A;;0x00100001;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)";
+
         let wide_name = to_wide_null(name);
-        // SAFETY: `wide_name` is NUL-terminated UTF-16 and security attributes are null.
-        let handle = unsafe { CreateMutexW(ptr::null(), 0, wide_name.as_ptr()) };
+
+        // First try opening an existing mutex with minimal synchronize/modify rights so
+        // mutexes created by SYSTEM/HWiNFO/MSI Center do not fail with ERROR_ACCESS_DENIED.
+        // SAFETY: `wide_name` is NUL-terminated UTF-16.
+        let mut handle =
+            unsafe { OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, 0, wide_name.as_ptr()) };
+
+        if handle.is_null() {
+            let sddl_wide = to_wide_null(MUTEX_SDDL);
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            // SAFETY: `sddl_wide` is NUL-terminated UTF-16 and `sd` receives a LocalAlloc SD.
+            let sd_ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    ptr::null_mut(),
+                )
+            };
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: if sd_ok != 0 { sd } else { ptr::null_mut() },
+                bInheritHandle: 0,
+            };
+            let sa_ptr: *const SECURITY_ATTRIBUTES = if sd_ok != 0 { &sa } else { ptr::null() };
+            // SAFETY: `wide_name` is NUL-terminated UTF-16 and `sa_ptr` is null or valid.
+            handle = unsafe { CreateMutexW(sa_ptr, 0, wide_name.as_ptr()) };
+            if sd_ok != 0 && !sd.is_null() {
+                // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+                unsafe {
+                    LocalFree(sd as HLOCAL);
+                }
+            }
+        }
+
         if handle.is_null() {
             // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
             let code = unsafe { GetLastError() };

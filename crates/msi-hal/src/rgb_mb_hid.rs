@@ -11,14 +11,17 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS,
-    FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
+    ERROR_NO_MORE_ITEMS, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HMODULE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
     WriteFile,
 };
+use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows_sys::core::GUID;
 
 use crate::{HalError, HalResult};
@@ -86,6 +89,16 @@ struct HidAttributes {
     version_number: u16,
 }
 
+#[repr(C)]
+struct HidPCaps {
+    usage: u16,
+    usage_page: u16,
+    input_report_byte_length: u16,
+    output_report_byte_length: u16,
+    feature_report_byte_length: u16,
+    _reserved: [u16; 27],
+}
+
 type HidDGetHidGuidFn = unsafe extern "system" fn(hid_guid: *mut GUID);
 type HidDGetAttributesFn =
     unsafe extern "system" fn(hid_device_object: HANDLE, attributes: *mut HidAttributes) -> u8;
@@ -104,6 +117,11 @@ type HidDSetFeatureFn = unsafe extern "system" fn(
     report_buffer: *const c_void,
     report_buffer_length: u32,
 ) -> u8;
+type HidDGetPreparsedDataFn =
+    unsafe extern "system" fn(hid_device_object: HANDLE, preparsed_data: *mut *mut c_void) -> u8;
+type HidDFreePreparsedDataFn = unsafe extern "system" fn(preparsed_data: *mut c_void) -> u8;
+type HidPGetCapsFn =
+    unsafe extern "system" fn(preparsed_data: *mut c_void, capabilities: *mut HidPCaps) -> i32;
 
 struct HidDll {
     module: HMODULE,
@@ -112,6 +130,9 @@ struct HidDll {
     get_serial: HidDGetSerialNumberStringFn,
     get_feature: HidDGetFeatureFn,
     set_feature: HidDSetFeatureFn,
+    get_preparsed_data: Option<HidDGetPreparsedDataFn>,
+    free_preparsed_data: Option<HidDFreePreparsedDataFn>,
+    get_caps: Option<HidPGetCapsFn>,
 }
 
 impl HidDll {
@@ -131,6 +152,9 @@ impl HidDll {
                 get_serial: resolve_proc(module, c"HidD_GetSerialNumberString")?,
                 get_feature: resolve_proc(module, c"HidD_GetFeature")?,
                 set_feature: resolve_proc(module, c"HidD_SetFeature")?,
+                get_preparsed_data: resolve_proc(module, c"HidD_GetPreparsedData").ok(),
+                free_preparsed_data: resolve_proc(module, c"HidD_FreePreparsedData").ok(),
+                get_caps: resolve_proc(module, c"HidP_GetCaps").ok(),
             })
         })();
 
@@ -178,12 +202,25 @@ impl Drop for DevInfoSet {
     }
 }
 
+struct EventGuard(HANDLE);
+
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned event handle from `CreateEventW`.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 struct HidDevice(HANDLE);
 
 impl HidDevice {
     fn open(path: &str) -> HalResult<Self> {
         let wide = to_wide_null(path);
-        // SAFETY: `wide` is NUL-terminated UTF-16; security attributes and template file are null.
+        // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OVERLAPPED` enables bounded waits.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -191,7 +228,7 @@ impl HidDevice {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 ptr::null(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_FLAG_OVERLAPPED,
                 ptr::null_mut(),
             )
         };
@@ -203,42 +240,89 @@ impl HidDevice {
         Ok(Self(handle))
     }
 
-    fn write_report(&self, report: &[u8]) -> HalResult<()> {
+    fn wait_overlapped(
+        &self,
+        ov: &mut OVERLAPPED,
+        event: HANDLE,
+        timeout_ms: u32,
+        op: &str,
+    ) -> HalResult<usize> {
+        // SAFETY: `event` is a valid manual-reset Win32 event handle.
+        let wait_rc = unsafe { WaitForSingleObject(event, timeout_ms) };
+        if wait_rc != WAIT_OBJECT_0 {
+            // SAFETY: `self.0` is a valid overlapped handle; cancel pending I/O before returning.
+            unsafe {
+                CancelIo(self.0);
+            }
+            if wait_rc == WAIT_TIMEOUT {
+                return Err(HalError::Other(format!("{op} timed out after {timeout_ms} ms")));
+            }
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_error(code, op));
+        }
+
+        let mut transferred = 0u32;
+        // SAFETY: `self.0`, `ov`, and `transferred` are valid after `WAIT_OBJECT_0`.
+        let ok = unsafe { GetOverlappedResult(self.0, ov, &mut transferred, 1) };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_error(code, op));
+        }
+        Ok(transferred as usize)
+    }
+
+    fn write_report_timeout(&self, report: &[u8], timeout_ms: u32) -> HalResult<()> {
         let len = u32::try_from(report.len())
             .map_err(|_| HalError::Other("HID output report exceeds u32::MAX".to_string()))?;
-        let mut written: u32 = 0;
-        // SAFETY: `self.0` is a valid open file handle, `report` is valid for `len` bytes,
-        // and `written` is a valid stack `u32`.
-        let ok = unsafe {
-            WriteFile(
-                self.0,
-                report.as_ptr(),
-                len,
-                &mut written,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+        // SAFETY: Creates an unnamed manual-reset event.
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if event.is_null() {
             let code = unsafe { GetLastError() };
-            return Err(map_win32_error(code, "WriteFile(HID output report)"));
+            return Err(map_win32_error(code, "CreateEventW(HID write)"));
+        }
+        let _event_guard = EventGuard(event);
+
+        // SAFETY: `OVERLAPPED` is zero-initialized with `hEvent` set.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event;
+        let mut written: u32 = 0;
+        // SAFETY: `self.0` is an open overlapped HID handle and `report` is valid for `len` bytes.
+        let ok = unsafe { WriteFile(self.0, report.as_ptr(), len, &mut written, &mut ov) };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            if code != ERROR_IO_PENDING {
+                return Err(map_win32_error(code, "WriteFile(HID output report)"));
+            }
+            let _ = self.wait_overlapped(&mut ov, event, timeout_ms, "WriteFile(HID output report)")?;
         }
         Ok(())
     }
 
-    fn read_report(&self, buf: &mut [u8]) -> HalResult<usize> {
+    fn read_report_timeout(&self, buf: &mut [u8], timeout_ms: u32) -> HalResult<usize> {
         let len = u32::try_from(buf.len())
             .map_err(|_| HalError::Other("HID input buffer exceeds u32::MAX".to_string()))?;
-        let mut read: u32 = 0;
-        // SAFETY: `self.0` is a valid open file handle, `buf` is valid for `len` writable bytes,
-        // and `read` is a valid stack `u32`.
-        let ok = unsafe { ReadFile(self.0, buf.as_mut_ptr(), len, &mut read, ptr::null_mut()) };
-        if ok == 0 {
-            // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+        // SAFETY: Creates an unnamed manual-reset event.
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if event.is_null() {
             let code = unsafe { GetLastError() };
+            return Err(map_win32_error(code, "CreateEventW(HID read)"));
+        }
+        let _event_guard = EventGuard(event);
+
+        // SAFETY: `OVERLAPPED` is zero-initialized with `hEvent` set.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event;
+        let mut read: u32 = 0;
+        // SAFETY: `self.0` is an open overlapped HID handle and `buf` is valid for `len` bytes.
+        let ok = unsafe { ReadFile(self.0, buf.as_mut_ptr(), len, &mut read, &mut ov) };
+        if ok != 0 {
+            return Ok(read as usize);
+        }
+        let code = unsafe { GetLastError() };
+        if code != ERROR_IO_PENDING {
             return Err(map_win32_error(code, "ReadFile(HID input report)"));
         }
-        Ok(read as usize)
+        self.wait_overlapped(&mut ov, event, timeout_ms, "ReadFile(HID input report)")
     }
 }
 
@@ -414,8 +498,29 @@ pub(crate) fn parse_board_id(serial: &str) -> String {
     serial.chars().take(4).collect()
 }
 
+fn query_hid_caps(hid: &HidDll, dev: &HidDevice) -> Option<HidPCaps> {
+    let get_pp = hid.get_preparsed_data?;
+    let free_pp = hid.free_preparsed_data?;
+    let get_caps = hid.get_caps?;
+    let mut pp: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev.0` is an open HID handle and `pp` receives an opaque preparsed data pointer.
+    if unsafe { get_pp(dev.0, &mut pp) } == 0 || pp.is_null() {
+        return None;
+    }
+    let mut caps: HidPCaps = unsafe { std::mem::zeroed() };
+    // SAFETY: `pp` is valid preparsed data and `caps` is sized for `HIDP_CAPS`.
+    let status = unsafe { get_caps(pp, &mut caps) };
+    // SAFETY: `pp` must be freed via `HidD_FreePreparsedData`.
+    unsafe {
+        free_pp(pp);
+    }
+    (status >= 0).then_some(caps)
+}
+
 fn open_msi_mb_hid(hid: &HidDll) -> HalResult<(String, HidDevice, HidAttributes)> {
     let paths = enumerate_hid_paths(hid)?;
+    let mut fallback: Option<(String, HidDevice, HidAttributes)> = None;
+
     for path in paths {
         let Ok(dev) = HidDevice::open(&path) else {
             continue;
@@ -428,21 +533,32 @@ fn open_msi_mb_hid(hid: &HidDll) -> HalResult<(String, HidDevice, HidAttributes)
         };
         // SAFETY: `dev.0` is an open HID handle and `attrs.size` is initialized.
         let ok = unsafe { (hid.get_attributes)(dev.0, &mut attrs) };
-        if ok != 0 && attrs.vendor_id == MSI_HID_VID && attrs.product_id == MSI_HID_PID {
+        if ok == 0 || attrs.vendor_id != MSI_HID_VID || attrs.product_id != MSI_HID_PID {
+            continue;
+        }
+        if let Some(caps) = query_hid_caps(hid, &dev)
+            && caps.feature_report_byte_length as usize == FEATURE_REPORT_LEN
+            && caps.output_report_byte_length as usize == GLOBAL_REPORT_LEN
+        {
             return Ok((path, dev, attrs));
+        }
+        if fallback.is_none() {
+            fallback = Some((path, dev, attrs));
         }
     }
 
-    Err(HalError::Unsupported(format!(
-        "MSI Mystic Light HID device VID_{MSI_HID_VID:04X}&PID_{MSI_HID_PID:04X} not found"
-    )))
+    fallback.ok_or_else(|| {
+        HalError::Unsupported(format!(
+            "MSI Mystic Light HID device VID_{MSI_HID_VID:04X}&PID_{MSI_HID_PID:04X} not found"
+        ))
+    })
 }
 
 fn get_led_global(dev: &HidDevice) -> HalResult<bool> {
     let out = build_get_led_global_report();
-    dev.write_report(&out)?;
+    dev.write_report_timeout(&out, 500)?;
     let mut input = [0u8; GLOBAL_REPORT_LEN];
-    let n = dev.read_report(&mut input)?;
+    let n = dev.read_report_timeout(&mut input, 500)?;
     if n <= 11 {
         return Err(HalError::Other(format!(
             "Get_LEDGlobal input report too short ({n} bytes)"
@@ -468,6 +584,8 @@ fn get_feature_report(hid: &HidDll, dev: &HidDevice) -> HalResult<[u8; FEATURE_R
         let code = unsafe { GetLastError() };
         return Err(map_win32_error(code, "HidD_GetFeature(0x52)"));
     }
+    // `MSI_7B10Led.Get_CurrentLedSetting()` subtracts 4 from FeatureData[62] after GetFeature.
+    buf[62] = buf[62].wrapping_sub(4);
     Ok(buf)
 }
 
@@ -563,7 +681,10 @@ pub fn set_mb_global_led(on: bool) -> HalResult<()> {
     let hid = HidDll::load()?;
     let (_path, dev, _attrs) = open_msi_mb_hid(&hid)?;
     let report = build_set_led_global_report(on);
-    dev.write_report(&report)
+    dev.write_report_timeout(&report, 500)?;
+    let mut ack = [0u8; GLOBAL_REPORT_LEN];
+    let _ = dev.read_report_timeout(&mut ack, 250);
+    Ok(())
 }
 
 /// Apply lighting settings to a single motherboard Mystic Light zone via Feature Report `0x52`.
@@ -602,12 +723,15 @@ pub fn apply_mb_all_zones(
     speed_0_2: u8,
     save_flash: bool,
 ) -> HalResult<()> {
-    const ALL_ZONES: [MbZone; 5] = [
+    const ALL_ZONES: [MbZone; 8] = [
         MbZone::Jrgb1,
-        MbZone::Jrgb2,
+        MbZone::Jpipe1,
+        MbZone::Jpipe2,
         MbZone::Jrainbow1,
         MbZone::Jrainbow2,
+        MbZone::Jcorsair,
         MbZone::OnboardLed,
+        MbZone::Jrgb2,
     ];
 
     let hid = HidDll::load()?;

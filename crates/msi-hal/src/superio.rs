@@ -492,7 +492,9 @@ impl SuperIoSession {
         self.pio_outb(ec_port, EC_PAGE_SELECT_CMD)?;
         self.pio_outb(ec_port, page)?;
         self.pio_outb(ec_port + 1, reg)?;
-        self.pio_inb(ec_port + 2)
+        let val = self.pio_inb(ec_port + 2)?;
+        let _ = self.pio_outb(ec_port, EC_PAGE_SELECT_CMD);
+        Ok(val)
     }
 
     fn write_ec_byte_unlocked(&self, page: u8, reg: u8, val: u8) -> HalResult<()> {
@@ -505,7 +507,9 @@ impl SuperIoSession {
         self.pio_outb(ec_port, EC_PAGE_SELECT_CMD)?;
         self.pio_outb(ec_port, page)?;
         self.pio_outb(ec_port + 1, reg)?;
-        self.pio_outb(ec_port + 2, val)
+        self.pio_outb(ec_port + 2, val)?;
+        let _ = self.pio_outb(ec_port, EC_PAGE_SELECT_CMD);
+        Ok(())
     }
 
     fn pio_outb(&self, port: u16, val: u8) -> HalResult<()> {

@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -78,17 +78,56 @@ impl ServiceResponse {
     }
 }
 
+unsafe extern "system" {
+    fn WaitNamedPipeW(lpNamedPipeName: *const u16, nTimeOut: u32) -> i32;
+}
+
+/// Returns `%ProgramData%\MsiCenterRust` for shared `msi-service` configuration storage.
+pub fn shared_config_dir() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("MsiCenterRust")
+}
+
+/// Returns `%LOCALAPPDATA%\MsiCenterRust` for per-user UI fallback configuration storage.
+pub fn local_user_config_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("MsiCenterRust")
+}
+
+fn open_pipe_with_retry() -> Result<std::fs::File, String> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let wide_name: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+
+    for attempt in 0..6 {
+        match OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+            Ok(file) => return Ok(file),
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 5 => {
+                // SAFETY: `wide_name` is NUL-terminated UTF-16.
+                unsafe {
+                    WaitNamedPipeW(wide_name.as_ptr(), 150);
+                }
+            }
+            Err(err) => {
+                return Err(format!("failed to connect to service pipe {PIPE_NAME}: {err}"));
+            }
+        }
+    }
+
+    Err(format!("timed out waiting for busy service pipe {PIPE_NAME}"))
+}
+
 /// Sends a single [`ServiceRequest`] to `msi-service` over [`PIPE_NAME`] and reads one [`ServiceResponse`].
 pub fn send_service_request(req: &ServiceRequest) -> Result<ServiceResponse, String> {
     let mut payload =
         serde_json::to_string(req).map_err(|err| format!("failed to serialize request: {err}"))?;
     payload.push('\n');
 
-    let mut pipe = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(PIPE_NAME)
-        .map_err(|err| format!("failed to connect to service pipe {PIPE_NAME}: {err}"))?;
+    let mut pipe = open_pipe_with_retry()?;
 
     pipe.write_all(payload.as_bytes())
         .map_err(|err| format!("failed to write request to service pipe: {err}"))?;

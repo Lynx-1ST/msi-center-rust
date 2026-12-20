@@ -212,6 +212,8 @@ export interface DramDimmInfo {
   spd_addr7: number;
   ene_addr7: number;
   chip_id: number;
+  kind?: string;
+  port?: number;
 }
 
 export interface RgbProbeSnapshot {

@@ -20,6 +20,8 @@ const SPD_BASE_ADDR7: u8 = 0x50;
 const ENE_BASE_ADDR7: u8 = 0x70;
 const MAX_DIMM_SLOTS: u8 = 8;
 
+const SPD_DDR5_DEVICE_TYPE: u8 = 0x12;
+
 const ENE_CHIP_ID_0268: u16 = 0x0268;
 const ENE_CHIP_ID_0053: u16 = 0x0053;
 const ENE_CHIP_ID_3077: u16 = 0x3077;
@@ -71,7 +73,7 @@ pub enum DramRgbMode {
     Static = 1,
     Breathing = 2,
     Flashing = 3,
-    Rainbow = 7,
+    Rainbow = 5,
 }
 
 /// Map a DIMM slot (`0..8`) to its 7-bit SPD address (`0x50..=0x57`).
@@ -146,6 +148,17 @@ fn select_smbus_port(pio: &PawnIoHandle, port: i64) -> HalResult<i64> {
     Ok(out.first().copied().unwrap_or(0) as i64)
 }
 
+fn smbus_read_byte(pio: &PawnIoHandle, addr7: u8, cmd: u8) -> HalResult<u8> {
+    let inputs = encode_smbus_xfer(addr7, SMBUS_READ, cmd, PROTO_BYTE_DATA, &[]);
+    let out = pio.execute(FN_SMBUS_XFER, &inputs, 1)?;
+    let val = out.first().copied().ok_or_else(|| {
+        HalError::Other(format!(
+            "SmbusPIIX4 BYTE_DATA read at {addr7:#04x} cmd {cmd:#04x} returned no data"
+        ))
+    })?;
+    Ok(val as u8)
+}
+
 fn smbus_write_byte(pio: &PawnIoHandle, addr7: u8, cmd: u8, val: u8) -> HalResult<()> {
     let inputs = encode_smbus_xfer(addr7, SMBUS_WRITE, cmd, PROTO_BYTE_DATA, &[val]);
     pio.execute(FN_SMBUS_XFER, &inputs, 0)?;
@@ -202,6 +215,17 @@ fn scan_dimms_on_port(pio: &PawnIoHandle, port: i64) -> Vec<DramDimmInfo> {
     let mut dimms = Vec::new();
     for slot in 0..MAX_DIMM_SLOTS {
         let spd_addr7 = spd_addr7_for_slot(slot);
+        let is_ddr5 = matches!(
+            smbus_read_byte(pio, spd_addr7, 0x82),
+            Ok(SPD_DDR5_DEVICE_TYPE)
+        ) || matches!(
+            smbus_read_byte(pio, spd_addr7, 0x02),
+            Ok(SPD_DDR5_DEVICE_TYPE)
+        );
+        if !is_ddr5 {
+            continue;
+        }
+
         let ene_addr7 = ene_addr7_for_slot(slot);
 
         if ene_select_reg(pio, ene_addr7, ENE_REG_CHIP_ID_80XX).is_err() {
@@ -242,9 +266,17 @@ fn scan_dimms_on_port(pio: &PawnIoHandle, port: i64) -> Vec<DramDimmInfo> {
 }
 
 fn scan_dimms(pio: &PawnIoHandle) -> Vec<DramDimmInfo> {
-    let dimms = scan_dimms_on_port(pio, 0);
-    if !dimms.is_empty() {
-        return dimms;
+    if let Ok(old_port) = select_smbus_port(pio, 0) {
+        let dimms = scan_dimms_on_port(pio, 0);
+        let _ = select_smbus_port(pio, old_port);
+        if !dimms.is_empty() {
+            return dimms;
+        }
+    } else {
+        let dimms = scan_dimms_on_port(pio, 0);
+        if !dimms.is_empty() {
+            return dimms;
+        }
     }
 
     if let Ok(old_port) = select_smbus_port(pio, 1) {
@@ -268,7 +300,12 @@ pub fn probe_ene_ddr5_dimms() -> HalResult<Vec<DramDimmInfo>> {
 
 /// Apply an RGB lighting mode across all detected ENE DDR5 DIMMs under `MUTEX_SMBUS`.
 /// Returns the number of DIMMs updated.
-pub fn apply_dram_rgb(mode: DramRgbMode, rgb1: [u8; 3], rgb2: [u8; 3]) -> HalResult<usize> {
+pub fn apply_dram_rgb(
+    mode: DramRgbMode,
+    rgb1: [u8; 3],
+    rgb2: [u8; 3],
+    speed_0_2: u8,
+) -> HalResult<usize> {
     let _mutex = GlobalMutexGuard::acquire(MUTEX_SMBUS, SMBUS_MUTEX_TIMEOUT_MS)?;
     let pio = PawnIoHandle::open()?;
     pio.load_binary(MOD_SMBUS_PIIX4)?;
@@ -285,39 +322,55 @@ pub fn apply_dram_rgb(mode: DramRgbMode, rgb1: [u8; 3], rgb2: [u8; 3]) -> HalRes
         DramRgbMode::Static => (DramRgbMode::Static as u8, rgb1, rgb1),
         _ => (mode as u8, rgb1, rgb2),
     };
+    let speed = speed_0_2.min(2);
+
+    let mut updated = 0usize;
+    let mut last_err: Option<HalError> = None;
 
     for dimm in &dimms {
-        let prev_port = if dimm.port != 0 {
-            Some(select_smbus_port(&pio, dimm.port)?)
-        } else {
-            None
-        };
+        let prev_port = select_smbus_port(&pio, dimm.port).ok();
 
-        let res = (|| -> HalResult<()> {
-            let (reg_direct, reg_mode, reg_speed, reg_color_base, reg_apply) =
-                dimm.kind.registers();
+        let mut dimm_res = Ok(());
+        for attempt in 0..2 {
+            dimm_res = (|| -> HalResult<()> {
+                let (reg_direct, reg_mode, reg_speed, reg_color_base, reg_apply) =
+                    dimm.kind.registers();
 
-            ene_write_byte(&pio, dimm.ene_addr7, reg_direct, 0x00)?;
-            ene_write_byte(&pio, dimm.ene_addr7, reg_mode, style)?;
-            ene_write_byte(&pio, dimm.ene_addr7, reg_speed, 0x00)?;
+                ene_write_byte(&pio, dimm.ene_addr7, reg_direct, 0x00)?;
+                ene_write_byte(&pio, dimm.ene_addr7, reg_mode, style)?;
+                ene_write_byte(&pio, dimm.ene_addr7, reg_speed, speed)?;
 
-            for led_idx in 0..ENE_LED_COUNT {
-                let color = if led_idx % 2 == 0 { c1 } else { c2 };
-                let reg_color = reg_color_base + (led_idx * 3) as u16;
-                ene_write_rbg_block(&pio, dimm.ene_addr7, reg_color, color)?;
+                for led_idx in 0..ENE_LED_COUNT {
+                    let color = if led_idx % 2 == 0 { c1 } else { c2 };
+                    let reg_color = reg_color_base + (led_idx * 3) as u16;
+                    ene_write_rbg_block(&pio, dimm.ene_addr7, reg_color, color)?;
+                }
+
+                ene_write_byte(&pio, dimm.ene_addr7, reg_apply, 0x01)
+            })();
+            if dimm_res.is_ok() {
+                break;
             }
-
-            ene_write_byte(&pio, dimm.ene_addr7, reg_apply, 0x01)
-        })();
+            if attempt == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
 
         if let Some(old_port) = prev_port {
             let _ = select_smbus_port(&pio, old_port);
         }
 
-        res?;
+        match dimm_res {
+            Ok(()) => updated += 1,
+            Err(err) => last_err = Some(err),
+        }
     }
 
-    Ok(dimms.len())
+    if updated > 0 {
+        Ok(updated)
+    } else {
+        Err(last_err.unwrap_or_else(|| HalError::Other("failed to update DRAM RGB".into())))
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +441,6 @@ mod tests {
         assert_eq!(DramRgbMode::Static as u8, 1);
         assert_eq!(DramRgbMode::Breathing as u8, 2);
         assert_eq!(DramRgbMode::Flashing as u8, 3);
-        assert_eq!(DramRgbMode::Rainbow as u8, 7);
+        assert_eq!(DramRgbMode::Rainbow as u8, 5);
     }
 }
