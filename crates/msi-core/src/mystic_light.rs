@@ -266,6 +266,22 @@ fn scale_mb_brightness(brightness_0_100: u8) -> u8 {
     (brightness_0_100.min(100) as u16).div_ceil(10) as u8
 }
 
+fn gpu_color_mode(style: LedStyle) -> u8 {
+    match style {
+        LedStyle::Rainbow | LedStyle::RainbowWave => 0,
+        _ => 1,
+    }
+}
+
+fn scale_rgb_brightness(rgb: [u8; 3], brightness_0_100: u8) -> [u8; 3] {
+    let pct = u16::from(brightness_0_100.min(100));
+    [
+        ((u16::from(rgb[0]) * pct) / 100) as u8,
+        ((u16::from(rgb[1]) * pct) / 100) as u8,
+        ((u16::from(rgb[2]) * pct) / 100) as u8,
+    ]
+}
+
 /// Applies the active Mystic Light configuration independently to Motherboard, GPU, and DRAM,
 /// isolating per-device errors into [`ApplyRgbReport`].
 pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
@@ -319,13 +335,19 @@ pub fn apply_config(config: &MysticLightConfig) -> ApplyRgbReport {
         [0, 0, 0],
         scale_gpu_brightness(gpu_cfg.brightness),
         scale_gpu_speed(gpu_cfg.speed),
-        1,
+        gpu_color_mode(gpu_cfg.style),
     ));
 
+    let dram_rgb1 = scale_rgb_brightness(dram_cfg.rgb1, dram_cfg.brightness);
+    let dram_rgb2 = if dram_cfg.style == LedStyle::Steady {
+        dram_rgb1
+    } else {
+        scale_rgb_brightness(dram_cfg.rgb2, dram_cfg.brightness)
+    };
     let dram = map_hal_res(apply_dram_rgb(
         dram_cfg.style.into(),
-        dram_cfg.rgb1,
-        dram_cfg.rgb2,
+        dram_rgb1,
+        dram_rgb2,
     ));
 
     ApplyRgbReport {

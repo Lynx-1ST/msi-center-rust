@@ -63,8 +63,9 @@ pub const NVAPI_FAN_COOLERS_CONTROL_SIZE: usize = 0x5ac;
 pub const NVAPI_I2C_INFO_VER_V3: u32 = 0x3_0040;
 pub const NVAPI_I2C_INFO_SIZE: usize = 0x40;
 const NV5000_I2C_ADDR: u8 = 0xD0;
-const NV5000_I2C_PORT_ID: u8 = 6;
+const NV5000_I2C_PORT_ID: u8 = 1;
 const NV5000_I2C_SPEED: u32 = 0xffff;
+const NV5000_I2C_SPEED_KHZ: u32 = 6;
 
 const FAN_INFO_COUNT_OFFSET: usize = 0x08;
 const FAN_INFO_ENTRIES_OFFSET: usize = 0x0c;
@@ -520,7 +521,7 @@ impl NvApiSession {
             data: data.as_mut_ptr(),
             cb_size: data.len() as u32,
             i2c_speed: NV5000_I2C_SPEED,
-            i2c_speed_khz: 0,
+            i2c_speed_khz: NV5000_I2C_SPEED_KHZ,
             port_id: NV5000_I2C_PORT_ID,
             _pad2: [0; 3],
             is_port_id_set: 1,
@@ -822,22 +823,41 @@ pub fn apply_gpu_rgb_nv5000(
     let gpu = nvapi.first_physical_gpu()?;
 
     nvapi.i2c_write_bytes(gpu, 0x06, &mut [0x01])?;
-    nvapi.i2c_write_bytes(gpu, 0x22, &mut [style as u8])?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
+
+    if style == GpuRgbStyle::Off {
+        nvapi.i2c_write_bytes(gpu, 0x22, &mut [GpuRgbStyle::Off as u8])?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        nvapi.i2c_write_bytes(gpu, 0x3F, &mut [0x00])?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        return Ok(());
+    }
 
     let mut bgr1 = rgb_to_bgr(rgb1);
     let mut bgr2 = rgb_to_bgr(rgb2);
     let mut bgr3 = rgb_to_bgr(rgb3);
     nvapi.i2c_write_bytes(gpu, 0x27, &mut bgr1)?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
     nvapi.i2c_write_bytes(gpu, 0x28, &mut bgr2)?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
     nvapi.i2c_write_bytes(gpu, 0x29, &mut bgr3)?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
 
     let mut brightness = [encode_nv5000_brightness(brightness_1_5)];
     let mut speed = [encode_nv5000_speed(speed_1_3)];
     let mut mode = [color_mode];
     nvapi.i2c_write_bytes(gpu, 0x36, &mut brightness)?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
     nvapi.i2c_write_bytes(gpu, 0x38, &mut speed)?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
     nvapi.i2c_write_bytes(gpu, 0x46, &mut mode)?;
-    nvapi.i2c_write_bytes(gpu, 0x3F, &mut [0x00])
+    std::thread::sleep(std::time::Duration::from_millis(5));
+
+    nvapi.i2c_write_bytes(gpu, 0x22, &mut [style as u8])?;
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    nvapi.i2c_write_bytes(gpu, 0x3F, &mut [0x00])?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1205,8 +1225,11 @@ mod tests {
         assert_eq!(std::mem::offset_of!(NvI2cInfoV3, data), 0x20);
         assert_eq!(std::mem::offset_of!(NvI2cInfoV3, cb_size), 0x28);
         assert_eq!(std::mem::offset_of!(NvI2cInfoV3, i2c_speed), 0x2c);
+        assert_eq!(std::mem::offset_of!(NvI2cInfoV3, i2c_speed_khz), 0x30);
         assert_eq!(std::mem::offset_of!(NvI2cInfoV3, port_id), 0x34);
         assert_eq!(std::mem::offset_of!(NvI2cInfoV3, is_port_id_set), 0x38);
+        assert_eq!(NV5000_I2C_PORT_ID, 1);
+        assert_eq!(NV5000_I2C_SPEED_KHZ, 6);
     }
 
     #[test]

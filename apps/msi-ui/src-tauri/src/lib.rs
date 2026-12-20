@@ -13,7 +13,6 @@ use std::{
 use msi_core::{
     cooling::{COOLING_PROFILE_COUNT, CoolingConfig, FanControlMode},
     ipc::{ServiceRequest, ServiceResponse, send_service_request},
-    msi_hal::rgb_mb_hid::set_mb_global_led,
     mystic_light::{MysticLightConfig, apply_config as apply_mystic_light},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -302,11 +301,11 @@ async fn set_master_led(enable: bool) -> Result<(), String> {
     if try_service_ok(&ServiceRequest::SetMasterLed(enable))? {
         return Ok(());
     }
-    if let Ok(mut cfg) = load_local_mystic_light_config() {
-        cfg.master_on = enable;
-        let _ = save_local_mystic_light_config(&cfg);
-    }
-    set_mb_global_led(enable).map_err(|err| err.to_string())
+    let mut cfg = load_local_mystic_light_config()?;
+    cfg.master_on = enable;
+    save_local_mystic_light_config(&cfg)?;
+    let _ = apply_mystic_light(&cfg);
+    Ok(())
 }
 
 #[tauri::command]

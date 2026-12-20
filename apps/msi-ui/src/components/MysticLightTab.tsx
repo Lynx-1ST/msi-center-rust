@@ -386,7 +386,7 @@ export function MysticLightTab() {
 
           <ColorWheel
             color={currentSetting.rgb1}
-            onChange={(rgb) => updateSetting({ rgb1: rgb })}
+            onChange={(rgb) => updateSetting({ rgb1: rgb, rgb2: rgb })}
           />
 
           {/* RGB Numeric Inputs */}
@@ -409,7 +409,7 @@ export function MysticLightTab() {
                     );
                     const nextRgb: RgbTriple = [...currentSetting.rgb1] as RgbTriple;
                     nextRgb[idx] = val;
-                    updateSetting({ rgb1: nextRgb });
+                    updateSetting({ rgb1: nextRgb, rgb2: nextRgb });
                   }}
                   className="w-12 text-right bg-transparent text-white font-semibold outline-none tabular-nums"
                 />
@@ -503,7 +503,10 @@ export function MysticLightTab() {
                   <button
                     key={idx}
                     type="button"
-                    onClick={() => updateSetting({ rgb1: [...fav] as RgbTriple })}
+                    onClick={() => {
+                      const next = [...fav] as RgbTriple;
+                      updateSetting({ rgb1: next, rgb2: next });
+                    }}
                     className={`h-9 rounded-xl border transition cursor-pointer ${
                       selected
                         ? "border-white ring-2 ring-rose-500/50 scale-105"
