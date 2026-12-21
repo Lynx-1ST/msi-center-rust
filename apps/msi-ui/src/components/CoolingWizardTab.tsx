@@ -408,7 +408,14 @@ export function CoolingWizardTab() {
 
   const activeIdx = config.active_profile;
   const profile = config.profiles[activeIdx] ?? config.profiles[0];
-  const isAllBios = profile.fans.every((f) => f === "Bios");
+  const isAllBios =
+    profile.fans.every((f) => f === "Bios") && profile.frozr_ai === "Off";
+
+  const applyManualFan = (idx: number, duty: number) => {
+    void api.setFanManual(idx, duty).catch((err) => {
+      setStatusBanner(err instanceof Error ? err.message : String(err));
+    });
+  };
 
   const updateActiveProfile = (updater: (p: CoolingProfile) => CoolingProfile) => {
     setConfig((prev) => {
@@ -439,7 +446,6 @@ export function CoolingWizardTab() {
     setConfig(next);
     try {
       await api.applyCoolingConfig(next);
-      await api.restoreBiosFans();
       setStatusBanner("Restored all 8 motherboard fans to BIOS automatic control.");
     } catch (err) {
       setStatusBanner(err instanceof Error ? err.message : String(err));
@@ -788,9 +794,13 @@ export function CoolingWizardTab() {
                     updateActiveProfile((p) => {
                       const fans = [...p.fans];
                       fans[idx] = { Manual: manualDuty };
-                      return { ...p, fans };
+                      const frozr_sys_fan_mask =
+                        idx >= 2
+                          ? p.frozr_sys_fan_mask & ~(1 << (idx - 2))
+                          : p.frozr_sys_fan_mask;
+                      return { ...p, fans, frozr_sys_fan_mask };
                     });
-                    void api.setFanManual(idx, manualDuty);
+                    applyManualFan(idx, manualDuty);
                   }}
                   className={`py-1 rounded-lg font-medium cursor-pointer ${
                     isManual
@@ -823,8 +833,8 @@ export function CoolingWizardTab() {
                         return { ...p, fans };
                       });
                     }}
-                    onMouseUp={() => void api.setFanManual(idx, manualDuty)}
-                    onTouchEnd={() => void api.setFanManual(idx, manualDuty)}
+                    onMouseUp={() => applyManualFan(idx, manualDuty)}
+                    onTouchEnd={() => applyManualFan(idx, manualDuty)}
                     className="w-full msi-slider"
                   />
                 </div>
@@ -1043,12 +1053,19 @@ export function CoolingWizardTab() {
               <button
                 type="button"
                 onClick={() => {
-                  const next = !profile.gpu.zero_frozr;
+                  const prevVal = profile.gpu.zero_frozr;
+                  const next = !prevVal;
                   updateActiveProfile((p) => ({
                     ...p,
                     gpu: { ...p.gpu, zero_frozr: next },
                   }));
-                  void api.setGpuZeroFrozr(next);
+                  void api.setGpuZeroFrozr(next).catch((err) => {
+                    updateActiveProfile((p) => ({
+                      ...p,
+                      gpu: { ...p.gpu, zero_frozr: prevVal },
+                    }));
+                    setStatusBanner(err instanceof Error ? err.message : String(err));
+                  });
                 }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
                   profile.gpu.zero_frozr

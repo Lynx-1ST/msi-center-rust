@@ -152,6 +152,11 @@ pub fn send_service_request(req: &ServiceRequest) -> Result<ServiceResponse, Str
         .map_err(|err| format!("failed to parse service response JSON: {err}"))
 }
 
+/// Returns `true` if `dir/cooling.json` has been explicitly saved on disk.
+pub fn has_saved_cooling_config(dir: &Path) -> bool {
+    dir.join(COOLING_CONFIG_FILE).exists()
+}
+
 /// Loads [`CoolingConfig`] from `dir/cooling.json`, falling back to [`CoolingConfig::default`]
 /// if the file does not exist or cannot be parsed.
 pub fn load_cooling_config(dir: &Path) -> CoolingConfig {

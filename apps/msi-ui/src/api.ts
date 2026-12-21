@@ -252,7 +252,7 @@ export const api = {
       running: false,
       elevated: false,
       mode: "Browser Preview (Mock)",
-      version: "0.1.3",
+      version: "0.1.4",
     })),
 
   startElevatedService: (): Promise<void> =>

@@ -275,8 +275,8 @@ pub fn read_system_checker() -> HalResult<SystemCheckerSnapshot> {
         0
     };
 
-    let disk_usage_pct = read_system_disk_capacity_pct()
-        .or_else(|_| read_pdh_disk_usage_pct())?;
+    let disk_usage_pct = read_pdh_disk_usage_pct()
+        .or_else(|_| read_system_disk_capacity_pct())?;
 
     Ok(SystemCheckerSnapshot {
         disk_usage_pct,
@@ -469,7 +469,15 @@ pub fn free_up_memory() -> HalResult<MemoryCleanupResult> {
 
 /// Launches the built-in Windows Disk Cleanup utility (`cleanmgr.exe`) detached.
 pub fn launch_disk_cleanup() -> HalResult<()> {
-    let _child = Command::new(r"C:\Windows\System32\cleanmgr.exe").spawn()?;
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| String::from(r"C:\Windows"));
+    let cleanmgr = std::path::Path::new(&sys_root)
+        .join("System32")
+        .join("cleanmgr.exe");
+    let _child = if cleanmgr.exists() {
+        Command::new(cleanmgr).spawn()?
+    } else {
+        Command::new("cleanmgr.exe").spawn()?
+    };
     Ok(())
 }
 

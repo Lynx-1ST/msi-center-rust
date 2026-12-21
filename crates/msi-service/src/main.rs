@@ -99,8 +99,10 @@ struct ServiceState {
     cooler_boost_until: Option<Instant>,
     last_fan_temps: [f32; FAN_CHANNEL_COUNT],
     last_fan_duties: [u8; FAN_CHANNEL_COUNT],
+    applied_fan_duties: [Option<u8>; FAN_CHANNEL_COUNT],
     last_gpu_temp: f32,
     last_gpu_duty: u8,
+    applied_gpu_duty: Option<u8>,
 }
 
 impl ServiceState {
@@ -119,8 +121,10 @@ impl ServiceState {
             cooler_boost_until: None,
             last_fan_temps: [f32::NAN; FAN_CHANNEL_COUNT],
             last_fan_duties: [0; FAN_CHANNEL_COUNT],
+            applied_fan_duties: [None; FAN_CHANNEL_COUNT],
             last_gpu_temp: f32::NAN,
             last_gpu_duty: 0,
+            applied_gpu_duty: None,
         }
     }
 }
@@ -333,16 +337,37 @@ fn resolve_temp_source(snap: &HardwareSnapshot, source: &str) -> Option<f32> {
     snap.cpu.as_ref().and_then(|c| c.temp_c)
 }
 
+struct AppliedCoolingState {
+    fans_active: bool,
+    gpu_active: bool,
+    applied_fans: [Option<u8>; FAN_CHANNEL_COUNT],
+    applied_gpu: Option<u8>,
+}
+
 fn apply_cooling_profile_hardware(
     profile: &msi_core::cooling::CoolingProfile,
     snap: &HardwareSnapshot,
-) -> Result<(bool, bool), String> {
+) -> Result<AppliedCoolingState, String> {
     let mut any_manual_or_smart = false;
+    let mut applied_fans = [None; FAN_CHANNEL_COUNT];
+    let frozr_duty_opt = if let (Some(cpu_temp), Some(gpu_temp)) = (
+        snap.cpu.as_ref().and_then(|c| c.temp_c),
+        snap.gpu.as_ref().map(|g| g.temp_c as f32),
+    ) {
+        profile.frozr_ai.evaluate(cpu_temp, gpu_temp)
+    } else {
+        None
+    };
+
     for (ch, mode) in profile.fans.iter().enumerate() {
         let frozr_overrides = ch >= 2
             && !matches!(profile.frozr_ai, FrozrAiMode::Off)
             && (profile.frozr_sys_fan_mask & (1 << (ch - 2))) != 0;
         if frozr_overrides {
+            if let Some(duty) = frozr_duty_opt {
+                msi_core::apply_fan_manual(ch, duty).map_err(|err| err.to_string())?;
+                applied_fans[ch] = Some(duty);
+            }
             any_manual_or_smart = true;
             continue;
         }
@@ -352,9 +377,15 @@ fn apply_cooling_profile_hardware(
             }
             FanControlMode::Manual(duty) => {
                 msi_core::apply_fan_manual(ch, *duty).map_err(|err| err.to_string())?;
+                applied_fans[ch] = Some(*duty);
                 any_manual_or_smart = true;
             }
-            FanControlMode::Smart(_) => {
+            FanControlMode::Smart(curve) => {
+                if let Some(temp_c) = resolve_temp_source(snap, &curve.temp_source) {
+                    let duty = curve.evaluate(temp_c, f32::NAN, 0);
+                    msi_core::apply_fan_manual(ch, duty).map_err(|err| err.to_string())?;
+                    applied_fans[ch] = Some(duty);
+                }
                 any_manual_or_smart = true;
             }
         }
@@ -364,9 +395,9 @@ fn apply_cooling_profile_hardware(
         any_manual_or_smart = true;
     }
 
-    let gpu_active = if profile.gpu.zero_frozr {
+    let (gpu_active, applied_gpu) = if profile.gpu.zero_frozr {
         msi_core::set_gpu_zero_frozr(true).map_err(|err| err.to_string())?;
-        false
+        (false, None)
     } else {
         let gpu_temp = snap.gpu.as_ref().map(|g| g.temp_c as f32).unwrap_or(50.0);
         let gpu_curve = msi_core::cooling::SmartFanCurve {
@@ -376,10 +407,15 @@ fn apply_cooling_profile_hardware(
         };
         let duty = gpu_curve.evaluate(gpu_temp, f32::NAN, 0);
         msi_core::apply_gpu_fan_duty_all(duty).map_err(|err| err.to_string())?;
-        true
+        (true, Some(duty))
     };
 
-    Ok((any_manual_or_smart, gpu_active))
+    Ok(AppliedCoolingState {
+        fans_active: any_manual_or_smart,
+        gpu_active,
+        applied_fans,
+        applied_gpu,
+    })
 }
 
 fn handle_request(state: &Arc<Mutex<ServiceState>>, req: ServiceRequest) -> ServiceResponse {
@@ -445,10 +481,12 @@ fn handle_request(state: &Arc<Mutex<ServiceState>>, req: ServiceRequest) -> Serv
                 (guard.cooling.profiles[idx].clone(), guard.cached_monitor.clone())
             };
             match apply_cooling_profile_hardware(&profile, &snap) {
-                Ok((fans_active, gpu_active)) => {
+                Ok(applied) => {
                     if let Ok(mut guard) = state.lock() {
-                        guard.fan_control_active = fans_active;
-                        guard.gpu_fan_control_active = gpu_active;
+                        guard.fan_control_active = applied.fans_active;
+                        guard.gpu_fan_control_active = applied.gpu_active;
+                        guard.applied_fan_duties = applied.applied_fans;
+                        guard.applied_gpu_duty = applied.applied_gpu;
                     }
                     ServiceResponse::ok_empty()
                 }
@@ -472,6 +510,7 @@ fn handle_request(state: &Arc<Mutex<ServiceState>>, req: ServiceRequest) -> Serv
                 }
                 guard.last_fan_temps[channel.min(FAN_CHANNEL_COUNT - 1)] = f32::NAN;
                 guard.last_fan_duties[channel.min(FAN_CHANNEL_COUNT - 1)] = duty_pct;
+                guard.applied_fan_duties[channel.min(FAN_CHANNEL_COUNT - 1)] = Some(duty_pct);
                 guard.fan_control_active = true;
                 let _ = save_cooling_config(&guard.config_dir, &guard.cooling);
             }
@@ -489,6 +528,7 @@ fn handle_request(state: &Arc<Mutex<ServiceState>>, req: ServiceRequest) -> Serv
                 guard.cooling.profiles[idx].fans.fill(FanControlMode::Bios);
                 guard.cooling.profiles[idx].frozr_ai = FrozrAiMode::Off;
                 guard.last_fan_temps = [f32::NAN; FAN_CHANNEL_COUNT];
+                guard.applied_fan_duties = [None; FAN_CHANNEL_COUNT];
                 guard.fan_control_active = false;
                 let _ = save_cooling_config(&guard.config_dir, &guard.cooling);
             }
@@ -509,8 +549,11 @@ fn handle_request(state: &Arc<Mutex<ServiceState>>, req: ServiceRequest) -> Serv
                     guard.cached_monitor.clone(),
                 )
             };
-            let res = if enable {
-                msi_core::set_gpu_zero_frozr(true)
+            let applied_duty = if enable {
+                if let Err(err) = msi_core::set_gpu_zero_frozr(true) {
+                    return ServiceResponse::err(err.to_string());
+                }
+                None
             } else {
                 let gpu_temp = snap.gpu.as_ref().map(|g| g.temp_c as f32).unwrap_or(50.0);
                 let gpu_curve = msi_core::cooling::SmartFanCurve {
@@ -519,11 +562,11 @@ fn handle_request(state: &Arc<Mutex<ServiceState>>, req: ServiceRequest) -> Serv
                     hysteresis_c: 2,
                 };
                 let duty = gpu_curve.evaluate(gpu_temp, f32::NAN, 0);
-                msi_core::apply_gpu_fan_duty_all(duty)
+                if let Err(err) = msi_core::apply_gpu_fan_duty_all(duty) {
+                    return ServiceResponse::err(err.to_string());
+                }
+                Some(duty)
             };
-            if let Err(err) = res {
-                return ServiceResponse::err(err.to_string());
-            }
             if let Ok(mut guard) = state.lock() {
                 let idx = guard
                     .cooling
@@ -532,25 +575,69 @@ fn handle_request(state: &Arc<Mutex<ServiceState>>, req: ServiceRequest) -> Serv
                 guard.cooling.profiles[idx].gpu.zero_frozr = enable;
                 guard.gpu_fan_control_active = !enable;
                 guard.last_gpu_temp = f32::NAN;
+                guard.applied_gpu_duty = applied_duty;
                 let _ = save_cooling_config(&guard.config_dir, &guard.cooling);
             }
             ServiceResponse::ok_empty()
         }
         ServiceRequest::SetGpuCoolerBoost(enable) => {
-            if let Err(err) = msi_core::set_gpu_cooler_boost(enable) {
-                return ServiceResponse::err(err.to_string());
-            }
-            if let Ok(mut guard) = state.lock() {
-                if enable {
+            if enable {
+                if let Err(err) = msi_core::set_gpu_cooler_boost(true) {
+                    return ServiceResponse::err(err.to_string());
+                }
+                if let Ok(mut guard) = state.lock() {
                     let idx = guard
                         .cooling
                         .active_profile
                         .min(guard.cooling.profiles.len().saturating_sub(1));
                     let secs = u64::from(guard.cooling.profiles[idx].gpu.cooler_boost_secs).max(1);
                     guard.cooler_boost_until = Some(Instant::now() + Duration::from_secs(secs));
-                } else {
-                    guard.cooler_boost_until = None;
+                    guard.applied_gpu_duty = Some(100);
                 }
+                return ServiceResponse::ok_empty();
+            }
+
+            let (zero_frozr, curve, snap) = {
+                let guard = match state.lock() {
+                    Ok(g) => g,
+                    Err(_) => return ServiceResponse::err("service state lock poisoned"),
+                };
+                let idx = guard
+                    .cooling
+                    .active_profile
+                    .min(guard.cooling.profiles.len().saturating_sub(1));
+                let gpu_cfg = &guard.cooling.profiles[idx].gpu;
+                (
+                    gpu_cfg.zero_frozr,
+                    gpu_cfg.software_curve,
+                    guard.cached_monitor.clone(),
+                )
+            };
+
+            let applied_duty = if zero_frozr {
+                if let Err(err) = msi_core::set_gpu_zero_frozr(true) {
+                    return ServiceResponse::err(err.to_string());
+                }
+                None
+            } else {
+                let gpu_temp = snap.gpu.as_ref().map(|g| g.temp_c as f32).unwrap_or(50.0);
+                let gpu_curve = msi_core::cooling::SmartFanCurve {
+                    temp_source: String::from("GPU"),
+                    points: curve,
+                    hysteresis_c: 2,
+                };
+                let duty = gpu_curve.evaluate(gpu_temp, f32::NAN, 0);
+                if let Err(err) = msi_core::apply_gpu_fan_duty_all(duty) {
+                    return ServiceResponse::err(err.to_string());
+                }
+                Some(duty)
+            };
+
+            if let Ok(mut guard) = state.lock() {
+                guard.cooler_boost_until = None;
+                guard.gpu_fan_control_active = !zero_frozr;
+                guard.last_gpu_temp = f32::NAN;
+                guard.applied_gpu_duty = applied_duty;
             }
             ServiceResponse::ok_empty()
         }
@@ -635,6 +722,7 @@ fn background_tick(state: &Arc<Mutex<ServiceState>>) {
             && Instant::now() >= deadline
         {
             guard.cooler_boost_until = None;
+            guard.applied_gpu_duty = None;
             expired_cooler_boost = true;
         }
 
@@ -660,7 +748,10 @@ fn background_tick(state: &Arc<Mutex<ServiceState>>) {
                 && let Some(frozr_duty) = frozr_duty_opt
                 && (profile.frozr_sys_fan_mask & (1 << (ch - 2))) != 0
             {
-                fan_updates.push((ch, frozr_duty));
+                if guard.applied_fan_duties[ch] != Some(frozr_duty) {
+                    guard.applied_fan_duties[ch] = Some(frozr_duty);
+                    fan_updates.push((ch, frozr_duty));
+                }
                 continue;
             }
             if let FanControlMode::Smart(curve) = mode
@@ -675,7 +766,10 @@ fn background_tick(state: &Arc<Mutex<ServiceState>>) {
                     guard.last_fan_temps[ch] = temp_c;
                 }
                 guard.last_fan_duties[ch] = duty;
-                fan_updates.push((ch, duty));
+                if guard.applied_fan_duties[ch] != Some(duty) {
+                    guard.applied_fan_duties[ch] = Some(duty);
+                    fan_updates.push((ch, duty));
+                }
             }
         }
 
@@ -705,7 +799,10 @@ fn background_tick(state: &Arc<Mutex<ServiceState>>) {
             }
             guard.last_gpu_duty = duty;
             guard.gpu_fan_control_active = true;
-            gpu_duty_update = Some(duty);
+            if guard.applied_gpu_duty != Some(duty) {
+                guard.applied_gpu_duty = Some(duty);
+                gpu_duty_update = Some(duty);
+            }
         }
     }
 
@@ -788,12 +885,14 @@ fn apply_saved_startup_configs(state: &Arc<Mutex<ServiceState>>) {
     let has_non_default_cooling = profile.fans.iter().any(|m| !matches!(m, FanControlMode::Bios))
         || (!matches!(profile.frozr_ai, FrozrAiMode::Off) && profile.frozr_sys_fan_mask != 0)
         || !profile.gpu.zero_frozr;
-    if has_non_default_cooling {
+    if ipc::has_saved_cooling_config(&config_dir) && has_non_default_cooling {
         match apply_cooling_profile_hardware(&profile, &snap) {
-            Ok((fans_active, gpu_active)) => {
+            Ok(applied) => {
                 if let Ok(mut guard) = state.lock() {
-                    guard.fan_control_active = fans_active;
-                    guard.gpu_fan_control_active = gpu_active;
+                    guard.fan_control_active = applied.fans_active;
+                    guard.gpu_fan_control_active = applied.gpu_active;
+                    guard.applied_fan_duties = applied.applied_fans;
+                    guard.applied_gpu_duty = applied.applied_gpu;
                 }
             }
             Err(err) => eprintln!("warning: failed to apply saved cooling config: {err}"),

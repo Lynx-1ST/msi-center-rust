@@ -47,7 +47,7 @@ impl LedStyle {
             Self::RainbowWave => MbLightingMode::RainbowWave,
             Self::Meteor => MbLightingMode::Meteor,
             Self::Lightning => MbLightingMode::Lightning,
-            Self::Marquee => MbLightingMode::JRainbow,
+            Self::Marquee => MbLightingMode::Marquee,
         }
     }
 
@@ -346,11 +346,16 @@ pub fn apply_target(config: &MysticLightConfig, target: Option<RgbTarget>) -> Ap
     };
 
     let gpu = if apply_gpu {
+        let gpu_rgb2 = if gpu_cfg.style == LedStyle::Breathing && gpu_cfg.rgb2 == gpu_cfg.rgb1 {
+            [0, 0, 0]
+        } else {
+            gpu_cfg.rgb2
+        };
         map_hal_res(apply_gpu_rgb_nv5000(
             gpu_cfg.style.into(),
             gpu_cfg.rgb1,
-            gpu_cfg.rgb2,
-            gpu_cfg.rgb2,
+            gpu_rgb2,
+            gpu_rgb2,
             scale_gpu_brightness(gpu_cfg.brightness),
             scale_gpu_speed(gpu_cfg.speed),
             gpu_color_mode(gpu_cfg.style),
@@ -431,7 +436,7 @@ mod tests {
         );
         assert_eq!(
             MbLightingMode::from(LedStyle::Marquee),
-            MbLightingMode::JRainbow
+            MbLightingMode::Marquee
         );
 
         assert_eq!(GpuRgbStyle::from(LedStyle::Breathing), GpuRgbStyle::Breath);

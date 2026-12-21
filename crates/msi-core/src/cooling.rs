@@ -238,7 +238,7 @@ impl CoolingProfile {
             name: name.into(),
             fans: std::array::from_fn(|_| FanControlMode::Bios),
             frozr_ai: FrozrAiMode::Off,
-            frozr_sys_fan_mask: 0,
+            frozr_sys_fan_mask: 0b0011_1111,
             gpu: GraphicsFanConfig::default(),
         }
     }
@@ -413,6 +413,7 @@ mod tests {
     fn cooling_config_rename_reset_and_json_round_trip() {
         let mut cfg = CoolingConfig::default();
         assert_eq!(cfg.profiles[0].name, "Profile 1");
+        assert_eq!(cfg.profiles[0].frozr_sys_fan_mask, 0b0011_1111);
         assert!(cfg.rename_profile(0, "Gaming").is_ok());
         assert_eq!(cfg.profiles[0].name, "Gaming");
         assert!(cfg.rename_profile(0, "   ").is_err());

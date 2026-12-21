@@ -45,6 +45,8 @@ pub const MSI_HID_PID: u16 = 0x0076;
 const REPORT_ID_GLOBAL: u8 = 0x01;
 const CMD_GET_LED_GLOBAL: u8 = 0xBA;
 const CMD_SET_LED_GLOBAL: u8 = 0xBB;
+const CMD_ENABLE_GEN2: u8 = 0x84;
+const JARGB_GEN2_PORTS: [u8; 3] = [0, 1, 2];
 const GLOBAL_REPORT_LEN: usize = 64;
 
 const FEATURE_REPORT_ID: u8 = 0x52;
@@ -87,6 +89,7 @@ pub enum MbLightingMode {
     DoubleFlashing = 4,
     Lightning = 5,
     Meteor = 7,
+    Marquee = 24,
     Rainbow = 25,
     RainbowWave = 26,
     JRainbow = 28,
@@ -632,6 +635,39 @@ pub(crate) fn build_set_led_global_report(on: bool) -> [u8; GLOBAL_REPORT_LEN] {
     buf
 }
 
+/// Build the 64-byte Output Report `0x01` for `Gen2Control.Enable_Gen2` (`[0]=0x01, [1]=0x84, [6]=port, [7]=enable`).
+pub(crate) fn build_enable_gen2_report(port: u8, enable: bool) -> [u8; GLOBAL_REPORT_LEN] {
+    let mut buf = [0u8; GLOBAL_REPORT_LEN];
+    buf[0] = REPORT_ID_GLOBAL;
+    buf[1] = CMD_ENABLE_GEN2;
+    buf[6] = port;
+    buf[7] = u8::from(enable);
+    buf
+}
+
+fn switch_jargb_ports_to_gen1(dev: &HidDevice) {
+    for port in JARGB_GEN2_PORTS {
+        let report = build_enable_gen2_report(port, false);
+        if dev.write_report_timeout(&report, 250).is_ok() {
+            let mut ack = [0u8; GLOBAL_REPORT_LEN];
+            let _ = dev.read_report_timeout(&mut ack, 250);
+        }
+    }
+}
+
+/// Sets `BoardSync` combine flags (`CombineJRGB`, `OnboardSync`, `CombineJRAINBOW1/2`) and
+/// clamps `JRAINBOW1/2` LED count bytes `[41]`/`[52]` per `MSI_7B10Led.cs:1128-1134, 1318-1338`.
+pub(crate) fn apply_board_sync_flags(report: &mut [u8; FEATURE_REPORT_LEN]) {
+    report[78] |= 0x80;
+    report[82] |= 0x07;
+    if report[41] > 200 {
+        report[41] = 100;
+    }
+    if report[52] > 200 && report[52] != 37 {
+        report[52] = 100;
+    }
+}
+
 fn is_rainbow_mode(mode: MbLightingMode) -> bool {
     matches!(
         mode,
@@ -738,6 +774,7 @@ pub fn apply_mb_all_zones(
     let _guard = HID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hid = HidDll::load()?;
     let (_path, dev, _attrs) = open_msi_mb_hid(&hid)?;
+    switch_jargb_ports_to_gen1(&dev);
     let mut report = get_feature_report(&hid, &dev)?;
     for zone in PRIMARY_ALL_ZONES {
         patch_zone_block(
@@ -750,6 +787,7 @@ pub fn apply_mb_all_zones(
             speed_0_2,
         );
     }
+    apply_board_sync_flags(&mut report);
     report[SAVE_TO_FLASH_OFFSET] = u8::from(save_flash);
     set_feature_report(&hid, &dev, &report)
 }
@@ -889,6 +927,25 @@ mod tests {
 
         assert_eq!(report[61], 0xAA);
         assert_eq!(report[62], 0xBB);
+    }
+
+    #[test]
+    fn enable_gen2_and_board_sync_helpers_match_spec() {
+        let rep = build_enable_gen2_report(2, false);
+        assert_eq!(rep[0], 0x01);
+        assert_eq!(rep[1], 0x84);
+        assert_eq!(rep[6], 2);
+        assert_eq!(rep[7], 0);
+
+        let mut feat = [0u8; FEATURE_REPORT_LEN];
+        feat[41] = 250;
+        feat[52] = 250;
+        feat[82] = 0x80;
+        apply_board_sync_flags(&mut feat);
+        assert_eq!(feat[78] & 0x80, 0x80);
+        assert_eq!(feat[82], 0x87);
+        assert_eq!(feat[41], 100);
+        assert_eq!(feat[52], 100);
     }
 
     #[test]

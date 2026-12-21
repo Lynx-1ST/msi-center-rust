@@ -100,21 +100,31 @@ export function SystemDiagnosisTab() {
     useState<MemoryCleanupResult | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
+  const refresh = useCallback(async (showSpinner = true) => {
+    if (showSpinner) {
+      setLoading(true);
+    }
     try {
       const data = await api.getDiagnosis();
       setDiag(data);
       setStatusMsg(null);
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : String(err));
+      if (showSpinner) {
+        setStatusMsg(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      if (showSpinner) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void refresh();
+    void refresh(true);
+    const id = window.setInterval(() => {
+      void refresh(false);
+    }, 2000);
+    return () => window.clearInterval(id);
   }, [refresh]);
 
   const handleCleanupDisk = async () => {
@@ -160,7 +170,7 @@ export function SystemDiagnosisTab() {
 
           <button
             type="button"
-            onClick={refresh}
+            onClick={() => void refresh(true)}
             disabled={loading}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-[#12141a] border border-[#262b38] text-slate-300 hover:text-white hover:border-slate-500 transition cursor-pointer"
           >
@@ -191,7 +201,7 @@ export function SystemDiagnosisTab() {
               <div className="flex items-center justify-between text-xs">
                 <span className="text-slate-300 font-medium flex items-center gap-1.5">
                   <HardDrive className="w-4 h-4 text-rose-400" />
-                  System Disk Usage
+                  Disk Activity
                 </span>
                 <span className="font-bold text-white tabular-nums">
                   {checker ? `${checker.disk_usage_pct}%` : "--"}
@@ -204,7 +214,7 @@ export function SystemDiagnosisTab() {
                 />
               </div>
               <p className="text-[11px] text-slate-400">
-                Launch Windows Disk Cleanup to reclaim temporary files
+                Real-time disk I/O load &bull; Launch Windows Disk Cleanup
               </p>
             </div>
 

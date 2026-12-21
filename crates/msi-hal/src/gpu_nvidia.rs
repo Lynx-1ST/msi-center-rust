@@ -1015,7 +1015,7 @@ pub(crate) fn build_fan_duty_buf(entries: &[(u32, u8)]) -> Vec<u8> {
         let base = FAN_CONTROL_ENTRIES_OFFSET + i * FAN_CONTROL_ENTRY_STRIDE;
         write_u32_le(&mut buf, base, cooler_id);
         write_u32_le(&mut buf, base + 0x04, pct.min(100) as u32);
-        write_u32_le(&mut buf, base + 0x08, 1);
+        write_u32_le(&mut buf, base + 0x08, u32::from(pct > 0));
     }
     buf
 }
@@ -1372,6 +1372,10 @@ mod tests {
         assert_eq!(read_u32_le(&duty_buf, 0x2c), Some(2));
         assert_eq!(read_u32_le(&duty_buf, 0x30), Some(100));
         assert_eq!(read_u32_le(&duty_buf, 0x34), Some(1));
+
+        let zero_buf = build_fan_duty_buf(&[(1, 0)]);
+        assert_eq!(read_u32_le(&zero_buf, 0x30), Some(0));
+        assert_eq!(read_u32_le(&zero_buf, 0x34), Some(0));
     }
 
     #[test]
