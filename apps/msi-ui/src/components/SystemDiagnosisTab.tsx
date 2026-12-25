@@ -8,12 +8,19 @@ import {
   Trash2,
   AlertTriangle,
 } from "lucide-react";
-import { api } from "../api";
+import { api, formatTemp } from "../api";
 import type {
   MemoryCleanupResult,
   StorageDriveInfo,
   SystemDiagnosisSnapshot,
+  TempUnit,
 } from "../types";
+
+function formatDataVolume(gb: number | null | undefined): string {
+  if (gb == null) return "--";
+  if (gb >= 1000) return `${(gb / 1024).toFixed(2)} TB`;
+  return `${gb} GB`;
+}
 
 function SmallDonut({
   percent,
@@ -92,7 +99,11 @@ function HealthBadge({ status }: { status: StorageDriveInfo["health_status"] }) 
   );
 }
 
-export function SystemDiagnosisTab() {
+export function SystemDiagnosisTab({
+  tempUnit = "C",
+}: {
+  tempUnit?: TempUnit;
+}) {
   const [diag, setDiag] = useState<SystemDiagnosisSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [freeing, setFreeing] = useState(false);
@@ -100,12 +111,14 @@ export function SystemDiagnosisTab() {
     useState<MemoryCleanupResult | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  const refresh = useCallback(async (showSpinner = true) => {
+  const refresh = useCallback(async (showSpinner = true, forceDrives = false) => {
     if (showSpinner) {
       setLoading(true);
     }
     try {
-      const data = await api.getDiagnosis();
+      const data = forceDrives
+        ? await api.refreshDiagnosis()
+        : await api.getDiagnosis();
       setDiag(data);
       setStatusMsg(null);
     } catch (err) {
@@ -120,9 +133,9 @@ export function SystemDiagnosisTab() {
   }, []);
 
   useEffect(() => {
-    void refresh(true);
+    void refresh(true, false);
     const id = window.setInterval(() => {
-      void refresh(false);
+      void refresh(false, false);
     }, 2000);
     return () => window.clearInterval(id);
   }, [refresh]);
@@ -170,7 +183,7 @@ export function SystemDiagnosisTab() {
 
           <button
             type="button"
-            onClick={() => void refresh(true)}
+            onClick={() => void refresh(true, true)}
             disabled={loading}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-[#12141a] border border-[#262b38] text-slate-300 hover:text-white hover:border-slate-500 transition cursor-pointer"
           >
@@ -333,18 +346,33 @@ export function SystemDiagnosisTab() {
                 </div>
 
                 <div className="text-[11px] text-slate-400 tabular-nums pt-1">
-                  Used{" "}
-                  <span className="text-slate-200 font-medium">
-                    {drive.used_gb.toFixed(1)} GB
-                  </span>{" "}
-                  &bull; Free{" "}
-                  <span className="text-slate-200 font-medium">
-                    {drive.free_gb.toFixed(1)} GB
-                  </span>{" "}
-                  &bull; Total{" "}
-                  <span className="text-slate-200 font-medium">
-                    {drive.total_gb.toFixed(1)} GB
-                  </span>
+                  <div>
+                    Used{" "}
+                    <span className="text-slate-200 font-medium">
+                      {drive.used_gb.toFixed(1)} GB
+                    </span>{" "}
+                    &bull; Free{" "}
+                    <span className="text-slate-200 font-medium">
+                      {drive.free_gb.toFixed(1)} GB
+                    </span>{" "}
+                    &bull; Total{" "}
+                    <span className="text-slate-200 font-medium">
+                      {drive.total_gb.toFixed(1)} GB
+                    </span>
+                  </div>
+                  {(drive.host_reads_gb != null || drive.host_writes_gb != null || drive.serial_number) && (
+                    <div className="pt-0.5 text-slate-400">
+                      Reads{" "}
+                      <span className="text-slate-200 font-medium">
+                        {formatDataVolume(drive.host_reads_gb)}
+                      </span>{" "}
+                      &bull; Writes{" "}
+                      <span className="text-slate-200 font-medium">
+                        {formatDataVolume(drive.host_writes_gb)}
+                      </span>
+                      {drive.serial_number ? ` • SN: ${drive.serial_number}` : ""}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -360,8 +388,12 @@ export function SystemDiagnosisTab() {
                       ? Math.min(100, Math.max(0, drive.temp_c))
                       : 0
                   }
-                  centerText={drive.temp_c != null ? `${drive.temp_c}°` : "--"}
-                  subText="Temp °C"
+                  centerText={
+                    drive.temp_c != null
+                      ? formatTemp(drive.temp_c, tempUnit).replace(/\s*°[CF]$/, "°")
+                      : "--"
+                  }
+                  subText={`Temp °${tempUnit}`}
                   colorA="#6366f1"
                   colorB="#e11d48"
                 />

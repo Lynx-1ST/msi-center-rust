@@ -7,18 +7,27 @@ pub mod mystic_light;
 
 pub use msi_hal;
 
+use std::time::Duration;
+
 use msi_hal::{
     HalError, HalResult,
-    cpu_amd::{self, CpuTelemetry},
-    gpu_nvidia::{self, GpuTelemetry},
+    cpu_amd::{self, CpuMonitor, CpuTelemetry},
+    gpu_nvidia::{self, GpuMonitor, GpuTelemetry},
     rgb_dram_smbus::{self, DramDimmInfo},
     rgb_mb_hid::{self, MbHidInfo},
     storage_sys::{
-        self, MemoryCleanupResult, StorageDriveInfo, SystemCheckerSnapshot,
+        self, DiskActivityMonitor, MemoryCleanupResult, StorageDriveInfo, StorageMonitor,
+        SystemCheckerSnapshot,
     },
     superio::{SuperIoProbeDump, SuperIoSession, SuperIoSnapshot},
 };
+pub use msi_hal::privilege::{
+    AutostartStatus, detect_conflicting_cooling_processes, query_autostart_status,
+    set_service_autostart_task, set_ui_autostart, stop_msi_mystic_light_services,
+};
 use serde::Serialize;
+
+const STORAGE_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Unified read-only snapshot for the Hardware Monitoring tab.
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +55,118 @@ fn format_hal_error(err: &HalError) -> String {
     match err {
         HalError::AccessDenied(msg) => format!("Requires Administrator ({msg})"),
         _ => err.to_string(),
+    }
+}
+
+/// Persistent telemetry collector reusing open PawnIO, PDH, NVAPI/NVML, and Storage
+/// sessions so periodic polling runs in milliseconds with zero artificial sleeps.
+pub struct TelemetryCollector {
+    cpu: CpuMonitor,
+    gpu: GpuMonitor,
+    superio: Option<SuperIoSession>,
+    storage: StorageMonitor,
+    disk_activity: DiskActivityMonitor,
+}
+
+impl Default for TelemetryCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TelemetryCollector {
+    /// Initializes persistent hardware monitors.
+    pub fn new() -> Self {
+        Self {
+            cpu: CpuMonitor::new(),
+            gpu: GpuMonitor::new(),
+            superio: SuperIoSession::open().ok(),
+            storage: StorageMonitor::new(),
+            disk_activity: DiskActivityMonitor::new(),
+        }
+    }
+
+    /// Collects a live [`HardwareSnapshot`] using persistent HAL sessions and cached storage SMART.
+    pub fn collect_hardware_snapshot(&mut self) -> HardwareSnapshot {
+        let (cpu, cpu_error) = match self.cpu.sample() {
+            Ok(val) => (Some(val), None),
+            Err(err) => (None, Some(format_hal_error(&err))),
+        };
+
+        let (gpu, gpu_error) = match self.gpu.read_telemetry() {
+            Ok(val) => (Some(val), None),
+            Err(err) => (None, Some(format_hal_error(&err))),
+        };
+
+        let (superio, superio_error) = self.read_superio_snapshot();
+
+        let (storage, storage_error) = match self.storage.read_drives(STORAGE_CACHE_TTL, false) {
+            Ok(val) => (val, None),
+            Err(err) => (Vec::new(), Some(format_hal_error(&err))),
+        };
+
+        HardwareSnapshot {
+            cpu,
+            cpu_error,
+            gpu,
+            gpu_error,
+            superio,
+            superio_error,
+            storage,
+            storage_error,
+        }
+    }
+
+    /// Collects [`SystemDiagnosisSnapshot`] using persistent PDH disk activity (0ms sleep) and
+    /// cached or freshly forced drive/SMART telemetry.
+    pub fn collect_system_diagnosis(
+        &mut self,
+        force_refresh_drives: bool,
+    ) -> SystemDiagnosisSnapshot {
+        let (checker, checker_error) =
+            match storage_sys::read_system_checker_with(&mut self.disk_activity) {
+                Ok(val) => (Some(val), None),
+                Err(err) => (None, Some(format_hal_error(&err))),
+            };
+
+        let max_age = if force_refresh_drives {
+            Duration::ZERO
+        } else {
+            STORAGE_CACHE_TTL
+        };
+        let (drives, drives_error) = match self.storage.read_drives(max_age, force_refresh_drives) {
+            Ok(val) => (val, None),
+            Err(err) => (Vec::new(), Some(format_hal_error(&err))),
+        };
+
+        SystemDiagnosisSnapshot {
+            checker,
+            checker_error,
+            drives,
+            drives_error,
+        }
+    }
+
+    fn read_superio_snapshot(&mut self) -> (Option<SuperIoSnapshot>, Option<String>) {
+        if let Some(ref session) = self.superio
+            && let Ok(snap) = session.read_snapshot()
+        {
+            return (Some(snap), None);
+        }
+        match SuperIoSession::open() {
+            Ok(session) => {
+                let res = match session.read_snapshot() {
+                    Ok(val) => (Some(val), None),
+                    Err(err) => (None, Some(format_hal_error(&err))),
+                };
+                self.superio = Some(session);
+                res
+            }
+            Err(err) => {
+                self.superio = None;
+                (None, Some(format_hal_error(&err)))
+            }
+        }
     }
 }
 

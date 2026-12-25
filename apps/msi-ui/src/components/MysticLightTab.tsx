@@ -14,6 +14,7 @@ import type {
   ApplyRgbReport,
   DeviceRgbSetting,
   LedStyle,
+  MbTargetZone,
   MysticLightConfig,
   RgbProbeSnapshot,
   RgbTriple,
@@ -30,9 +31,20 @@ const LED_STYLES: LedStyle[] = [
   "Flowing",
   "Rainbow",
   "RainbowWave",
+  "Wave",
   "Meteor",
   "Lightning",
   "Marquee",
+  "Chase",
+];
+
+const MB_ZONES: { value: MbTargetZone; label: string }[] = [
+  { value: "all", label: "All Board Zones (Synced)" },
+  { value: "jrgb1", label: "JRGB1 (12V 4-Pin)" },
+  { value: "jrgb2", label: "JRGB2 (12V 4-Pin)" },
+  { value: "jrainbow1", label: "JRAINBOW1 (5V ARGB)" },
+  { value: "jrainbow2", label: "JRAINBOW2 (5V ARGB)" },
+  { value: "onboard_led", label: "Onboard LED" },
 ];
 
 function hsvToRgb(h: number, s: number, v: number): RgbTriple {
@@ -169,6 +181,9 @@ export function MysticLightTab() {
   const [config, setConfig] = useState<MysticLightConfig | null>(null);
   const [probe, setProbe] = useState<RgbProbeSnapshot | null>(null);
   const [target, setTarget] = useState<DeviceTarget>("mb");
+  const [colorSlot, setColorSlot] = useState<1 | 2>(1);
+  const [saveFavMode, setSaveFavMode] = useState(false);
+  const [stoppingConflicts, setStoppingConflicts] = useState(false);
   const [applying, setApplying] = useState(false);
   const [report, setReport] = useState<ApplyRgbReport | null>(null);
   const [lastAppliedTarget, setLastAppliedTarget] = useState<
@@ -277,7 +292,31 @@ export function MysticLightTab() {
     }
   };
 
-  const rgbCss = `rgb(${currentSetting.rgb1[0]}, ${currentSetting.rgb1[1]}, ${currentSetting.rgb1[2]})`;
+  const activeColor: RgbTriple =
+    colorSlot === 1 ? currentSetting.rgb1 : currentSetting.rgb2;
+
+  const setActiveColor = (rgb: RgbTriple) => {
+    if (colorSlot === 1) {
+      updateSetting({ rgb1: rgb });
+    } else {
+      updateSetting({ rgb2: rgb });
+    }
+  };
+
+  const handleStopConflicts = async () => {
+    setStoppingConflicts(true);
+    setErrorMsg(null);
+    try {
+      await api.stopMsiMysticLight();
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStoppingConflicts(false);
+    }
+  };
+
+  const rgbCss = `rgb(${activeColor[0]}, ${activeColor[1]}, ${activeColor[2]})`;
 
   return (
     <div className="space-y-4">
@@ -305,6 +344,14 @@ export function MysticLightTab() {
                 >
                   <Copy className="w-3 h-3" />
                   <span>{copiedCmd ? "Copied" : "Copy"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleStopConflicts()}
+                  disabled={stoppingConflicts}
+                  className="px-3 py-1.5 rounded-lg bg-rose-500 text-white text-[11px] font-semibold hover:bg-rose-600 disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  {stoppingConflicts ? "Stopping..." : "Stop MSI Mystic Light"}
                 </button>
               </div>
             </div>
@@ -487,15 +534,49 @@ export function MysticLightTab() {
                 style={{ backgroundColor: rgbCss }}
               />
               <span className="text-xs text-slate-300 tabular-nums">
-                rgb({currentSetting.rgb1.join(", ")})
+                rgb({activeColor.join(", ")})
               </span>
             </div>
           </div>
 
-          <ColorWheel
-            color={currentSetting.rgb1}
-            onChange={(rgb) => updateSetting({ rgb1: rgb, rgb2: rgb })}
-          />
+          <div className="w-full grid grid-cols-2 gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => setColorSlot(1)}
+              className={`flex items-center justify-center gap-2 py-1.5 rounded-xl border cursor-pointer ${
+                colorSlot === 1
+                  ? "bg-[#12141a] border-rose-500/60 text-white font-semibold"
+                  : "bg-[#12141a]/60 border-[#262b38] text-slate-400 hover:text-white"
+              }`}
+            >
+              <span
+                className="w-3 h-3 rounded-full border border-white/30"
+                style={{
+                  backgroundColor: `rgb(${currentSetting.rgb1[0]}, ${currentSetting.rgb1[1]}, ${currentSetting.rgb1[2]})`,
+                }}
+              />
+              <span>Color 1</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setColorSlot(2)}
+              className={`flex items-center justify-center gap-2 py-1.5 rounded-xl border cursor-pointer ${
+                colorSlot === 2
+                  ? "bg-[#12141a] border-indigo-500/60 text-white font-semibold"
+                  : "bg-[#12141a]/60 border-[#262b38] text-slate-400 hover:text-white"
+              }`}
+            >
+              <span
+                className="w-3 h-3 rounded-full border border-white/30"
+                style={{
+                  backgroundColor: `rgb(${currentSetting.rgb2[0]}, ${currentSetting.rgb2[1]}, ${currentSetting.rgb2[2]})`,
+                }}
+              />
+              <span>Color 2</span>
+            </button>
+          </div>
+
+          <ColorWheel color={activeColor} onChange={setActiveColor} />
 
           {/* RGB Numeric Inputs */}
           <div className="grid grid-cols-3 gap-2 w-full">
@@ -509,15 +590,15 @@ export function MysticLightTab() {
                   type="number"
                   min={0}
                   max={255}
-                  value={currentSetting.rgb1[idx]}
+                  value={activeColor[idx]}
                   onChange={(e) => {
                     const val = Math.max(
                       0,
                       Math.min(255, Number(e.target.value) || 0)
                     );
-                    const nextRgb: RgbTriple = [...currentSetting.rgb1] as RgbTriple;
+                    const nextRgb: RgbTriple = [...activeColor] as RgbTriple;
                     nextRgb[idx] = val;
-                    updateSetting({ rgb1: nextRgb, rgb2: nextRgb });
+                    setActiveColor(nextRgb);
                   }}
                   className="w-12 text-right bg-transparent text-white font-semibold outline-none tabular-nums"
                 />
@@ -548,6 +629,27 @@ export function MysticLightTab() {
               ))}
             </select>
           </div>
+
+          {target === "mb" && !config.sync_all && (
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-300">
+                Motherboard Header / Zone
+              </label>
+              <select
+                value={currentSetting.mb_zone ?? "all"}
+                onChange={(e) =>
+                  updateSetting({ mb_zone: e.target.value as MbTargetZone })
+                }
+                className="w-full bg-[#12141a] border border-[#262b38] rounded-xl px-3 py-2 text-xs text-white font-medium outline-none cursor-pointer"
+              >
+                {MB_ZONES.map((z) => (
+                  <option key={z.value} value={z.value} className="bg-[#1a1d26]">
+                    {z.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {/* Light Speed & Brightness */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -596,24 +698,40 @@ export function MysticLightTab() {
               <span className="text-slate-300 font-medium">
                 Favorite Colors
               </span>
-              <span className="text-[11px] text-slate-500">
-                Click swatch to apply
-              </span>
+              <button
+                type="button"
+                onClick={() => setSaveFavMode((v) => !v)}
+                className={`text-[11px] px-2 py-0.5 rounded-md border cursor-pointer ${
+                  saveFavMode
+                    ? "bg-rose-500/20 border-rose-500/50 text-rose-200"
+                    : "bg-[#12141a] border-[#262b38] text-slate-400 hover:text-white"
+                }`}
+              >
+                {saveFavMode ? "Click slot to save Color" : "Save Color to Slot"}
+              </button>
             </div>
             <div className="grid grid-cols-8 gap-2">
               {config.favorite_colors.map((fav, idx) => {
                 const bg = `rgb(${fav[0]}, ${fav[1]}, ${fav[2]})`;
                 const selected =
-                  fav[0] === currentSetting.rgb1[0] &&
-                  fav[1] === currentSetting.rgb1[1] &&
-                  fav[2] === currentSetting.rgb1[2];
+                  fav[0] === activeColor[0] &&
+                  fav[1] === activeColor[1] &&
+                  fav[2] === activeColor[2];
                 return (
                   <button
                     key={idx}
                     type="button"
                     onClick={() => {
-                      const next = [...fav] as RgbTriple;
-                      updateSetting({ rgb1: next, rgb2: next });
+                      if (saveFavMode) {
+                        const nextCfg = structuredClone(config);
+                        nextCfg.favorite_colors[idx] = [...activeColor] as RgbTriple;
+                        setConfig(nextCfg);
+                        setSaveFavMode(false);
+                        void api.saveMysticLightConfig(nextCfg);
+                      } else {
+                        const next = [...fav] as RgbTriple;
+                        setActiveColor(next);
+                      }
                     }}
                     className={`h-9 rounded-xl border transition cursor-pointer ${
                       selected
@@ -621,7 +739,11 @@ export function MysticLightTab() {
                         : "border-[#262b38] hover:scale-105"
                     }`}
                     style={{ backgroundColor: bg }}
-                    title={`RGB(${fav.join(", ")})`}
+                    title={
+                      saveFavMode
+                        ? `Save RGB(${activeColor.join(", ")}) to Slot ${idx + 1}`
+                        : `RGB(${fav.join(", ")})`
+                    }
                   />
                 );
               })}

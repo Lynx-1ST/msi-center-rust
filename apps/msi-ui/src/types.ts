@@ -1,4 +1,22 @@
 export type TabId = "monitoring" | "cooling" | "mystic" | "diagnosis";
+export type TempUnit = "C" | "F";
+
+export interface UserPrefs {
+  tempUnit: TempUnit;
+  pollMs: number;
+}
+
+export interface AutostartStatus {
+  service_task_installed: boolean;
+  ui_autostart_enabled: boolean;
+  pawnio_installed: boolean;
+}
+
+export interface CoolerBoostStatus {
+  active: boolean;
+  remaining_secs: number;
+  cooling_conflicts: string[];
+}
 
 export interface ServiceStatus {
   running: boolean;
@@ -31,6 +49,9 @@ export interface GpuTelemetry {
   usage_pct: number;
   fans: GpuFanReading[];
   backend: string;
+  power_watts?: number | null;
+  vram_used_mb?: number | null;
+  vram_total_mb?: number | null;
 }
 
 export interface FanReading {
@@ -76,6 +97,8 @@ export interface StorageDriveInfo {
   used_gb: number;
   free_gb: number;
   used_pct: number;
+  host_reads_gb?: number | null;
+  host_writes_gb?: number | null;
 }
 
 export interface HardwareSnapshot {
@@ -169,9 +192,19 @@ export type LedStyle =
   | "Flowing"
   | "Rainbow"
   | "RainbowWave"
+  | "Wave"
   | "Meteor"
   | "Lightning"
-  | "Marquee";
+  | "Marquee"
+  | "Chase";
+
+export type MbTargetZone =
+  | "all"
+  | "jrgb1"
+  | "jrgb2"
+  | "jrainbow1"
+  | "jrainbow2"
+  | "onboard_led";
 
 export type RgbTriple = [number, number, number];
 
@@ -181,6 +214,7 @@ export interface DeviceRgbSetting {
   rgb2: RgbTriple;
   brightness: number;
   speed: number;
+  mb_zone?: MbTargetZone;
 }
 
 export interface MysticLightProfile {

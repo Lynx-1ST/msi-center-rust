@@ -124,6 +124,9 @@ pub struct PawnIoHandle {
     handle: HANDLE,
 }
 
+// SAFETY: Win32 device handles are process-wide and safe to move across threads under exclusive access.
+unsafe impl Send for PawnIoHandle {}
+
 impl PawnIoHandle {
     /// Open a handle to the PawnIO kernel driver via `ntdll.dll!NtOpenFile(\Device\PawnIO)`,
     /// matching `PawnIOLib.dll!pawnio_open`.

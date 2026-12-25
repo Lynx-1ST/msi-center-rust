@@ -8,11 +8,14 @@ use std::{
     ffi::c_void,
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use msi_core::{
-    HardwareSnapshot,
+    HardwareSnapshot, TelemetryCollector,
     cooling::{COOLING_PROFILE_COUNT, CoolingConfig, FanControlMode, FrozrAiMode},
     ipc::{ServiceRequest, ServiceResponse, local_user_config_dir, send_service_request},
     msi_hal::privilege::SingleInstanceGuard,
@@ -45,6 +48,7 @@ struct AppLifecycleState {
     allow_exit: AtomicBool,
     direct_hal_fans_dirty: AtomicBool,
     direct_hal_gpu_dirty: AtomicBool,
+    collector: Mutex<TelemetryCollector>,
 }
 
 impl Default for AppLifecycleState {
@@ -53,8 +57,17 @@ impl Default for AppLifecycleState {
             allow_exit: AtomicBool::new(false),
             direct_hal_fans_dirty: AtomicBool::new(false),
             direct_hal_gpu_dirty: AtomicBool::new(false),
+            collector: Mutex::new(TelemetryCollector::new()),
         }
     }
+}
+
+fn resolve_service_exe_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("msi-service.exe")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("msi-service.exe"))
 }
 
 /// Service connectivity status returned to the frontend (mirrors `ServiceStatus` in `types.ts`).
@@ -155,7 +168,11 @@ fn apply_cooling_in_process(
         .active_profile
         .min(COOLING_PROFILE_COUNT.saturating_sub(1));
     let profile = &config.profiles[idx];
-    let snapshot = msi_core::collect_hardware_snapshot();
+    let snapshot = state
+        .collector
+        .lock()
+        .map(|mut c| c.collect_hardware_snapshot())
+        .unwrap_or_else(|_| msi_core::collect_hardware_snapshot());
     let cpu_temp = snapshot
         .cpu
         .as_ref()
@@ -278,11 +295,7 @@ async fn get_service_status() -> Result<ServiceStatus, String> {
 #[tauri::command]
 async fn start_elevated_service() -> Result<(), String> {
     run_blocking(|| {
-        let exe_path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("msi-service.exe")))
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| PathBuf::from("msi-service.exe"));
+        let exe_path = resolve_service_exe_path();
 
         let op: Vec<u16> = "runas\0".encode_utf16().collect();
         let file: Vec<u16> = exe_path
@@ -315,23 +328,114 @@ async fn start_elevated_service() -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_monitor() -> Result<serde_json::Value, String> {
-    run_blocking(|| {
+async fn get_monitor(app: AppHandle) -> Result<serde_json::Value, String> {
+    run_blocking(move || {
         if let Some(snap) = try_service_json(&ServiceRequest::GetMonitor)? {
             return Ok(snap);
         }
-        serde_json::to_value(msi_core::collect_hardware_snapshot()).map_err(|err| err.to_string())
+        let lifecycle = app.state::<AppLifecycleState>();
+        let snap = lifecycle
+            .collector
+            .lock()
+            .map(|mut c| c.collect_hardware_snapshot())
+            .unwrap_or_else(|_| msi_core::collect_hardware_snapshot());
+        serde_json::to_value(snap).map_err(|err| err.to_string())
     })
     .await
 }
 
 #[tauri::command]
-async fn get_diagnosis() -> Result<serde_json::Value, String> {
-    run_blocking(|| {
+async fn get_diagnosis(app: AppHandle) -> Result<serde_json::Value, String> {
+    run_blocking(move || {
         if let Some(snap) = try_service_json(&ServiceRequest::GetDiagnosis)? {
             return Ok(snap);
         }
-        serde_json::to_value(msi_core::collect_system_diagnosis()).map_err(|err| err.to_string())
+        let lifecycle = app.state::<AppLifecycleState>();
+        let diag = lifecycle
+            .collector
+            .lock()
+            .map(|mut c| c.collect_system_diagnosis(false))
+            .unwrap_or_else(|_| msi_core::collect_system_diagnosis());
+        serde_json::to_value(diag).map_err(|err| err.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn refresh_diagnosis(app: AppHandle) -> Result<serde_json::Value, String> {
+    run_blocking(move || {
+        if let Some(snap) = try_service_json(&ServiceRequest::RefreshDiagnosis)? {
+            return Ok(snap);
+        }
+        let lifecycle = app.state::<AppLifecycleState>();
+        let diag = lifecycle
+            .collector
+            .lock()
+            .map(|mut c| c.collect_system_diagnosis(true))
+            .unwrap_or_else(|_| msi_core::collect_system_diagnosis());
+        serde_json::to_value(diag).map_err(|err| err.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_cooler_boost_status() -> Result<serde_json::Value, String> {
+    run_blocking(|| {
+        if let Some(status) = try_service_json(&ServiceRequest::GetCoolerBoostStatus)? {
+            return Ok(status);
+        }
+        Ok(serde_json::json!({
+            "active": false,
+            "remaining_secs": 0,
+            "cooling_conflicts": msi_core::detect_conflicting_cooling_processes(),
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn stop_msi_mystic_light() -> Result<String, String> {
+    run_blocking(|| {
+        if let Some(msg) = try_service_json::<String>(&ServiceRequest::StopMsiMysticLight)? {
+            return Ok(msg);
+        }
+        msi_core::stop_msi_mystic_light_services()
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_autostart_status() -> Result<msi_core::AutostartStatus, String> {
+    run_blocking(|| {
+        if let Some(status) = try_service_json(&ServiceRequest::GetAutostartStatus)? {
+            return Ok(status);
+        }
+        Ok(msi_core::query_autostart_status())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_service_autostart(enable: bool) -> Result<(), String> {
+    run_blocking(move || {
+        let exe_str = resolve_service_exe_path().to_string_lossy().into_owned();
+        if try_service_ok(&ServiceRequest::SetServiceAutostart {
+            enable,
+            service_exe: exe_str.clone(),
+        })? {
+            return Ok(());
+        }
+        msi_core::set_service_autostart_task(enable, std::path::Path::new(&exe_str))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_ui_autostart(enable: bool, minimized: bool) -> Result<(), String> {
+    run_blocking(move || {
+        let ui_exe = std::env::current_exe()
+            .map_err(|err| format!("failed to locate msi-ui.exe: {err}"))?;
+        msi_core::set_ui_autostart(enable, &ui_exe, minimized)
     })
     .await
 }
@@ -612,6 +716,7 @@ pub fn run() {
             start_elevated_service,
             get_monitor,
             get_diagnosis,
+            refresh_diagnosis,
             free_memory,
             cleanup_disk,
             get_cooling_config,
@@ -621,18 +726,46 @@ pub fn run() {
             restore_bios_fans,
             set_gpu_zero_frozr,
             set_gpu_cooler_boost,
+            get_cooler_boost_status,
             get_mystic_light_config,
             save_mystic_light_config,
             apply_mystic_light_config,
             set_master_led,
             probe_rgb,
+            stop_msi_mystic_light,
+            get_autostart_status,
+            set_service_autostart,
+            set_ui_autostart,
         ])
         .setup(|app| {
+            if std::env::args().any(|a| a == "--minimized")
+                && let Some(window) = app.get_webview_window("main")
+            {
+                let _ = window.destroy();
+            }
+
             let show_item = MenuItem::with_id(app, "show", "Show Dashboard", true, None::<&str>)?;
+            let prof1_item =
+                MenuItem::with_id(app, "cooling_p0", "Cooling: Profile 1", true, None::<&str>)?;
+            let prof2_item =
+                MenuItem::with_id(app, "cooling_p1", "Cooling: Profile 2", true, None::<&str>)?;
+            let prof3_item =
+                MenuItem::with_id(app, "cooling_p2", "Cooling: Profile 3", true, None::<&str>)?;
             let restore_item = MenuItem::with_id(
                 app,
                 "restore_fans",
                 "Restore BIOS Fans",
+                true,
+                None::<&str>,
+            )?;
+            let led_on_item =
+                MenuItem::with_id(app, "led_on", "Master LED: ON", true, None::<&str>)?;
+            let led_off_item =
+                MenuItem::with_id(app, "led_off", "Master LED: OFF", true, None::<&str>)?;
+            let boost_item = MenuItem::with_id(
+                app,
+                "cooler_boost",
+                "GPU Cooler Boost (30s)",
                 true,
                 None::<&str>,
             )?;
@@ -642,7 +775,18 @@ pub fn run() {
 
             let menu = Menu::with_items(
                 app,
-                &[&show_item, &restore_item, &free_mem_item, &quit_item],
+                &[
+                    &show_item,
+                    &prof1_item,
+                    &prof2_item,
+                    &prof3_item,
+                    &restore_item,
+                    &led_on_item,
+                    &led_off_item,
+                    &boost_item,
+                    &free_mem_item,
+                    &quit_item,
+                ],
             )?;
 
             let mut tray_builder = TrayIconBuilder::new()
@@ -651,6 +795,27 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_or_recreate_main_window(app),
+                    id @ ("cooling_p0" | "cooling_p1" | "cooling_p2") => {
+                        let idx = match id {
+                            "cooling_p0" => 0,
+                            "cooling_p1" => 1,
+                            _ => 2,
+                        };
+                        let app_handle = app.clone();
+                        std::thread::spawn(move || {
+                            if let Ok(Some(mut cfg)) =
+                                try_service_json::<CoolingConfig>(&ServiceRequest::GetCoolingConfig)
+                            {
+                                cfg.active_profile = idx;
+                                let _ = try_service(&ServiceRequest::ApplyCoolingConfig(cfg));
+                            } else if let Ok(mut cfg) = load_local_cooling_config() {
+                                cfg.active_profile = idx;
+                                let _ = save_local_cooling_config(&cfg);
+                                let lifecycle = app_handle.state::<AppLifecycleState>();
+                                let _ = apply_cooling_in_process(&cfg, &lifecycle);
+                            }
+                        });
+                    }
                     "restore_fans" => {
                         let app_handle = app.clone();
                         std::thread::spawn(move || {
@@ -660,6 +825,31 @@ pub fn run() {
                                     .state::<AppLifecycleState>()
                                     .direct_hal_fans_dirty
                                     .store(false, Ordering::SeqCst);
+                            }
+                        });
+                    }
+                    "led_on" | "led_off" => {
+                        let on = event.id.as_ref() == "led_on";
+                        std::thread::spawn(move || {
+                            if let Ok(None) = try_service(&ServiceRequest::SetMasterLed(on))
+                                && let Ok(mut cfg) = load_local_mystic_light_config()
+                            {
+                                cfg.master_on = on;
+                                let _ = save_local_mystic_light_config(&cfg);
+                                let _ = apply_mystic_light(&cfg);
+                            }
+                        });
+                    }
+                    "cooler_boost" => {
+                        let app_handle = app.clone();
+                        std::thread::spawn(move || {
+                            if let Ok(None) = try_service(&ServiceRequest::SetGpuCoolerBoost(true))
+                                && msi_core::set_gpu_cooler_boost(true).is_ok()
+                            {
+                                app_handle
+                                    .state::<AppLifecycleState>()
+                                    .direct_hal_gpu_dirty
+                                    .store(true, Ordering::SeqCst);
                             }
                         });
                     }

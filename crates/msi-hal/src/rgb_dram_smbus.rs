@@ -73,7 +73,10 @@ pub enum DramRgbMode {
     Static = 1,
     Breathing = 2,
     Flashing = 3,
+    ColorCycle = 4,
     Rainbow = 5,
+    ChaseFade = 6,
+    Chase = 7,
 }
 
 /// Map a DIMM slot (`0..8`) to its 7-bit SPD address (`0x50..=0x57`).
@@ -440,6 +443,9 @@ mod tests {
         assert_eq!(DramRgbMode::Static as u8, 1);
         assert_eq!(DramRgbMode::Breathing as u8, 2);
         assert_eq!(DramRgbMode::Flashing as u8, 3);
+        assert_eq!(DramRgbMode::ColorCycle as u8, 4);
         assert_eq!(DramRgbMode::Rainbow as u8, 5);
+        assert_eq!(DramRgbMode::ChaseFade as u8, 6);
+        assert_eq!(DramRgbMode::Chase as u8, 7);
     }
 }

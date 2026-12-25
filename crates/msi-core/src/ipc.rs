@@ -22,6 +22,7 @@ pub enum ServiceRequest {
     Ping,
     GetMonitor,
     GetDiagnosis,
+    RefreshDiagnosis,
     FreeMemory,
     CleanupDisk,
     GetCoolingConfig,
@@ -31,6 +32,7 @@ pub enum ServiceRequest {
     RestoreBiosFans,
     SetGpuZeroFrozr(bool),
     SetGpuCoolerBoost(bool),
+    GetCoolerBoostStatus,
     GetMysticLightConfig,
     SaveMysticLightConfig(MysticLightConfig),
     ApplyMysticLightConfig(MysticLightConfig),
@@ -40,6 +42,12 @@ pub enum ServiceRequest {
     },
     SetMasterLed(bool),
     ProbeRgb,
+    StopMsiMysticLight,
+    GetAutostartStatus,
+    SetServiceAutostart {
+        enable: bool,
+        service_exe: String,
+    },
 }
 
 /// Response returned by `msi-service` as a single JSON line.
@@ -242,6 +250,7 @@ mod tests {
             ServiceRequest::Ping,
             ServiceRequest::GetMonitor,
             ServiceRequest::GetDiagnosis,
+            ServiceRequest::RefreshDiagnosis,
             ServiceRequest::FreeMemory,
             ServiceRequest::CleanupDisk,
             ServiceRequest::GetCoolingConfig,
@@ -254,6 +263,7 @@ mod tests {
             ServiceRequest::RestoreBiosFans,
             ServiceRequest::SetGpuZeroFrozr(false),
             ServiceRequest::SetGpuCoolerBoost(true),
+            ServiceRequest::GetCoolerBoostStatus,
             ServiceRequest::GetMysticLightConfig,
             ServiceRequest::SaveMysticLightConfig(mystic.clone()),
             ServiceRequest::ApplyMysticLightConfig(mystic.clone()),
@@ -263,6 +273,12 @@ mod tests {
             },
             ServiceRequest::SetMasterLed(false),
             ServiceRequest::ProbeRgb,
+            ServiceRequest::StopMsiMysticLight,
+            ServiceRequest::GetAutostartStatus,
+            ServiceRequest::SetServiceAutostart {
+                enable: true,
+                service_exe: String::from(r"D:\Program Files\MSI Center Rust\msi-service.exe"),
+            },
         ];
 
         for req in &requests {

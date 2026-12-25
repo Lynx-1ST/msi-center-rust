@@ -6,7 +6,7 @@ use msi_hal::{
     HalError, HalResult,
     gpu_nvidia::{GpuRgbStyle, apply_gpu_rgb_nv5000},
     rgb_dram_smbus::{DramRgbMode, apply_dram_rgb},
-    rgb_mb_hid::{MbLightingMode, apply_mb_all_zones, set_mb_global_led},
+    rgb_mb_hid::{MbLightingMode, MbZone, apply_mb_all_zones, apply_mb_zone, set_mb_global_led},
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,9 +28,38 @@ pub enum LedStyle {
     Flowing,
     Rainbow,
     RainbowWave,
+    Wave,
     Meteor,
     Lightning,
     Marquee,
+    Chase,
+}
+
+/// Motherboard RGB header target when `sync_all` is disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MbTargetZone {
+    #[default]
+    All,
+    Jrgb1,
+    Jrgb2,
+    Jrainbow1,
+    Jrainbow2,
+    OnboardLed,
+}
+
+impl MbTargetZone {
+    /// Converts to a specific [`MbZone`], or `None` for [`MbTargetZone::All`].
+    pub const fn to_hal_zone(self) -> Option<MbZone> {
+        match self {
+            Self::All => None,
+            Self::Jrgb1 => Some(MbZone::Jrgb1),
+            Self::Jrgb2 => Some(MbZone::Jrgb2),
+            Self::Jrainbow1 => Some(MbZone::Jrainbow1),
+            Self::Jrainbow2 => Some(MbZone::Jrainbow2),
+            Self::OnboardLed => Some(MbZone::OnboardLed),
+        }
+    }
 }
 
 impl LedStyle {
@@ -44,10 +73,10 @@ impl LedStyle {
             Self::DoubleFlashing => MbLightingMode::DoubleFlashing,
             Self::Flowing => MbLightingMode::RainbowWave,
             Self::Rainbow => MbLightingMode::Rainbow,
-            Self::RainbowWave => MbLightingMode::RainbowWave,
+            Self::RainbowWave | Self::Wave => MbLightingMode::RainbowWave,
             Self::Meteor => MbLightingMode::Meteor,
             Self::Lightning => MbLightingMode::Lightning,
-            Self::Marquee => MbLightingMode::Marquee,
+            Self::Marquee | Self::Chase => MbLightingMode::Marquee,
         }
     }
 
@@ -62,9 +91,10 @@ impl LedStyle {
             Self::Flowing => GpuRgbStyle::Flowing,
             Self::Rainbow => GpuRgbStyle::ColorCycle,
             Self::RainbowWave => GpuRgbStyle::FlowingRgb,
+            Self::Wave => GpuRgbStyle::Wave,
             Self::Meteor => GpuRgbStyle::Meteor,
             Self::Lightning => GpuRgbStyle::Lightning,
-            Self::Marquee => GpuRgbStyle::Marquee,
+            Self::Marquee | Self::Chase => GpuRgbStyle::Marquee,
         }
     }
 
@@ -75,9 +105,10 @@ impl LedStyle {
             Self::Steady => DramRgbMode::Static,
             Self::Breathing => DramRgbMode::Breathing,
             Self::Flashing | Self::DoubleFlashing | Self::Lightning => DramRgbMode::Flashing,
-            Self::Flowing | Self::Rainbow | Self::RainbowWave | Self::Meteor | Self::Marquee => {
-                DramRgbMode::Rainbow
-            }
+            Self::Flowing | Self::Wave => DramRgbMode::ColorCycle,
+            Self::Rainbow | Self::RainbowWave => DramRgbMode::Rainbow,
+            Self::Meteor => DramRgbMode::ChaseFade,
+            Self::Marquee | Self::Chase => DramRgbMode::Chase,
         }
     }
 }
@@ -113,10 +144,12 @@ impl FromStr for LedStyle {
             "doubleflashing" => Ok(Self::DoubleFlashing),
             "flowing" => Ok(Self::Flowing),
             "rainbow" | "colorcycle" => Ok(Self::Rainbow),
-            "rainbowwave" | "wave" | "flowingrgb" => Ok(Self::RainbowWave),
+            "rainbowwave" | "flowingrgb" => Ok(Self::RainbowWave),
+            "wave" => Ok(Self::Wave),
             "meteor" => Ok(Self::Meteor),
             "lightning" => Ok(Self::Lightning),
             "marquee" => Ok(Self::Marquee),
+            "chase" => Ok(Self::Chase),
             _ => Err(HalError::Other(format!("unknown LED style: {s}"))),
         }
     }
@@ -130,6 +163,8 @@ pub struct DeviceRgbSetting {
     pub rgb2: [u8; 3],
     pub brightness: u8,
     pub speed: u8,
+    #[serde(default)]
+    pub mb_zone: MbTargetZone,
 }
 
 impl Default for DeviceRgbSetting {
@@ -140,6 +175,7 @@ impl Default for DeviceRgbSetting {
             rgb2: [0, 0, 255],
             brightness: 100,
             speed: 50,
+            mb_zone: MbTargetZone::All,
         }
     }
 }
@@ -275,9 +311,10 @@ fn scale_mb_brightness(brightness_0_100: u8) -> u8 {
     (brightness_0_100.min(100) as u16).div_ceil(10) as u8
 }
 
-fn gpu_color_mode(style: LedStyle) -> u8 {
+fn gpu_color_mode(style: LedStyle, rgb1: [u8; 3], rgb2: [u8; 3]) -> u8 {
     match style {
         LedStyle::Rainbow | LedStyle::RainbowWave => 0,
+        LedStyle::Wave if rgb1 == rgb2 => 0,
         _ => 1,
     }
 }
@@ -332,14 +369,30 @@ pub fn apply_target(config: &MysticLightConfig, target: Option<RgbTarget>) -> Ap
 
     let motherboard = if apply_mb {
         map_hal_res(set_mb_global_led(true).and_then(|()| {
-            apply_mb_all_zones(
-                mb_cfg.style.into(),
-                mb_cfg.rgb1,
-                mb_cfg.rgb2,
-                scale_mb_brightness(mb_cfg.brightness),
-                speed_level(mb_cfg.speed),
-                true,
-            )
+            let bright = scale_mb_brightness(mb_cfg.brightness);
+            let spd = speed_level(mb_cfg.speed);
+            if !config.sync_all
+                && let Some(zone) = mb_cfg.mb_zone.to_hal_zone()
+            {
+                apply_mb_zone(
+                    zone,
+                    mb_cfg.style.into(),
+                    mb_cfg.rgb1,
+                    mb_cfg.rgb2,
+                    bright,
+                    spd,
+                    true,
+                )
+            } else {
+                apply_mb_all_zones(
+                    mb_cfg.style.into(),
+                    mb_cfg.rgb1,
+                    mb_cfg.rgb2,
+                    bright,
+                    spd,
+                    true,
+                )
+            }
         }))
     } else {
         Ok(())
@@ -358,7 +411,7 @@ pub fn apply_target(config: &MysticLightConfig, target: Option<RgbTarget>) -> Ap
             gpu_rgb2,
             scale_gpu_brightness(gpu_cfg.brightness),
             scale_gpu_speed(gpu_cfg.speed),
-            gpu_color_mode(gpu_cfg.style),
+            gpu_color_mode(gpu_cfg.style, gpu_cfg.rgb1, gpu_cfg.rgb2),
         ))
     } else {
         Ok(())
@@ -454,7 +507,9 @@ mod tests {
             DramRgbMode::from(LedStyle::DoubleFlashing),
             DramRgbMode::Flashing
         );
-        assert_eq!(DramRgbMode::from(LedStyle::Meteor), DramRgbMode::Rainbow);
+        assert_eq!(DramRgbMode::from(LedStyle::Meteor), DramRgbMode::ChaseFade);
+        assert_eq!(DramRgbMode::from(LedStyle::Marquee), DramRgbMode::Chase);
+        assert_eq!(DramRgbMode::from(LedStyle::Wave), DramRgbMode::ColorCycle);
     }
 
     #[test]
@@ -480,6 +535,7 @@ mod tests {
             rgb2: [78, 90, 12],
             brightness: 80,
             speed: 40,
+            mb_zone: MbTargetZone::Jrainbow1,
         };
 
         let json = cfg.to_json().expect("serialize mystic light config");

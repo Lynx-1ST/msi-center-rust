@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::mem::{MaybeUninit, size_of};
 use std::process::Command;
 use std::ptr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -134,6 +134,8 @@ pub struct StorageDriveInfo {
     pub used_gb: f64,
     pub free_gb: f64,
     pub used_pct: u8,
+    pub host_reads_gb: Option<u64>,
+    pub host_writes_gb: Option<u64>,
 }
 
 /// RAII wrapper for a Win32 `HANDLE`.
@@ -239,6 +241,129 @@ fn open_device_with_fallback(path: &str, access_levels: &[u32]) -> Option<Handle
         }
     }
     None
+}
+
+/// Persistent PDH Disk Activity monitor (`\PhysicalDisk(_Total)\% Idle Time`, 0ms sleep/tick).
+pub struct DiskActivityMonitor {
+    query: Option<PdhQueryGuard>,
+    counter: isize,
+}
+
+impl Default for DiskActivityMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DiskActivityMonitor {
+    /// Opens a persistent PDH query and collects the initial baseline sample.
+    pub fn new() -> Self {
+        let (query, counter) = Self::open();
+        Self { query, counter }
+    }
+
+    fn open() -> (Option<PdhQueryGuard>, isize) {
+        let mut query_raw: isize = 0;
+        // SAFETY: `query_raw` is a valid out-pointer; `data_source` is null for real-time data.
+        if unsafe { PdhOpenQueryW(ptr::null(), 0, &mut query_raw) } != 0 {
+            return (None, 0);
+        }
+        let guard = PdhQueryGuard(query_raw);
+        let counter_path = to_wide_null(r"\PhysicalDisk(_Total)\% Idle Time");
+        let mut counter: isize = 0;
+        // SAFETY: `guard.0` is open and `counter_path` is NUL-terminated UTF-16.
+        if unsafe { PdhAddEnglishCounterW(guard.0, counter_path.as_ptr(), 0, &mut counter) } != 0 {
+            return (None, 0);
+        }
+        // SAFETY: `guard.0` has an active counter; collect initial baseline without sleeping.
+        let _ = unsafe { PdhCollectQueryData(guard.0) };
+        (Some(guard), counter)
+    }
+
+    /// Samples current disk activity percentage (`0..=100`) without sleeping.
+    pub fn sample(&mut self) -> HalResult<u8> {
+        if self.query.is_none() {
+            let (q, c) = Self::open();
+            self.query = q;
+            self.counter = c;
+        }
+        let Some(ref query) = self.query else {
+            return Err(HalError::Other("PDH disk activity query unavailable".into()));
+        };
+        // SAFETY: `query.0` is an open PDH query.
+        let status = unsafe { PdhCollectQueryData(query.0) };
+        if status != 0 {
+            self.query = None;
+            return Err(HalError::Win32 {
+                code: status as u32,
+                context: "PdhCollectQueryData".to_string(),
+            });
+        }
+        let mut fmt_val = MaybeUninit::<PDH_FMT_COUNTERVALUE>::zeroed();
+        // SAFETY: `self.counter` is valid and `fmt_val` is a properly aligned out-buffer.
+        let status = unsafe {
+            PdhGetFormattedCounterValue(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                ptr::null_mut(),
+                fmt_val.as_mut_ptr(),
+            )
+        };
+        if status != 0 {
+            return Err(HalError::Win32 {
+                code: status as u32,
+                context: "PdhGetFormattedCounterValue".to_string(),
+            });
+        }
+        // SAFETY: `PdhGetFormattedCounterValue` succeeded with `PDH_FMT_DOUBLE`.
+        let idle_pct = unsafe { fmt_val.assume_init().Anonymous.doubleValue };
+        Ok((100.0 - idle_pct).clamp(0.0, 100.0).round() as u8)
+    }
+}
+
+/// Reads System Checker metrics using a persistent [`DiskActivityMonitor`] with zero sleep.
+pub fn read_system_checker_with(monitor: &mut DiskActivityMonitor) -> HalResult<SystemCheckerSnapshot> {
+    let mut mem_status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+
+    // SAFETY: `mem_status` has `dwLength` initialized to `size_of::<MEMORYSTATUSEX>()`.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut mem_status) };
+    if ok == 0 {
+        return Err(last_win32_error("GlobalMemoryStatusEx"));
+    }
+
+    let total_memory_mb = mem_status.ullTotalPhys / (1024 * 1024);
+    let available_memory_mb = mem_status.ullAvailPhys / (1024 * 1024);
+    let memory_usage_pct = if mem_status.ullTotalPhys > 0 {
+        let used = mem_status
+            .ullTotalPhys
+            .saturating_sub(mem_status.ullAvailPhys);
+        ((used as f64 / mem_status.ullTotalPhys as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    } else {
+        0
+    };
+
+    let disk_usage_pct = monitor
+        .sample()
+        .or_else(|_| read_system_disk_capacity_pct())?;
+
+    Ok(SystemCheckerSnapshot {
+        disk_usage_pct,
+        memory_usage_pct,
+        total_memory_mb,
+        available_memory_mb,
+    })
 }
 
 /// Reads current disk activity percentage (via PDH `\PhysicalDisk(_Total)\% Idle Time`)
@@ -637,6 +762,8 @@ struct NvmeSmartTelemetry {
     life_cycle_pct: Option<u8>,
     health_status: HealthStatus,
     power_on_hours: Option<u32>,
+    host_reads_gb: Option<u64>,
+    host_writes_gb: Option<u64>,
 }
 
 fn kelvin_to_celsius(temp_k: u16) -> Option<i32> {
@@ -666,11 +793,18 @@ fn parse_nvme_smart_log(log: &[u8]) -> Option<NvmeSmartTelemetry> {
     let life_cycle_pct = 100u8.saturating_sub(pct_used);
     let power_on_hours = u32::from_le_bytes([log[112], log[113], log[114], log[115]]);
 
+    let units_read = u128::from_le_bytes(log[32..48].try_into().ok()?);
+    let units_written = u128::from_le_bytes(log[48..64].try_into().ok()?);
+    let host_reads_gb = ((units_read.saturating_mul(512_000)) >> 30) as u64;
+    let host_writes_gb = ((units_written.saturating_mul(512_000)) >> 30) as u64;
+
     Some(NvmeSmartTelemetry {
         temp_c,
         life_cycle_pct: Some(life_cycle_pct),
         health_status: health_status_from_life_cycle(life_cycle_pct),
         power_on_hours: Some(power_on_hours),
+        host_reads_gb: Some(host_reads_gb),
+        host_writes_gb: Some(host_writes_gb),
     })
 }
 
@@ -1016,12 +1150,73 @@ fn query_scsi_adapter_pcie_links() -> HashMap<String, (Option<String>, Option<St
     map
 }
 
+/// Cached storage & NVMe SMART monitor that avoids re-querying SetupAPI PCIe topology
+/// and throttles SMART IOCTLs to `max_age`.
+pub struct StorageMonitor {
+    disk_to_controller: HashMap<u32, String>,
+    controller_pcie: HashMap<String, (Option<String>, Option<String>)>,
+    last_drives: Vec<StorageDriveInfo>,
+    last_updated: Option<Instant>,
+}
+
+impl Default for StorageMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StorageMonitor {
+    /// Creates an empty [`StorageMonitor`] that populates on the first read.
+    pub fn new() -> Self {
+        Self {
+            disk_to_controller: HashMap::new(),
+            controller_pcie: HashMap::new(),
+            last_drives: Vec::new(),
+            last_updated: None,
+        }
+    }
+
+    /// Reads storage drives, returning cached results if newer than `max_age` and `!force_topology`.
+    pub fn read_drives(
+        &mut self,
+        max_age: Duration,
+        force_topology: bool,
+    ) -> HalResult<Vec<StorageDriveInfo>> {
+        if !force_topology
+            && let Some(ts) = self.last_updated
+            && ts.elapsed() < max_age
+        {
+            return Ok(self.last_drives.clone());
+        }
+
+        if force_topology || self.last_updated.is_none() {
+            self.disk_to_controller = map_disks_to_parent_controllers();
+            self.controller_pcie = query_scsi_adapter_pcie_links();
+        }
+
+        let drives = read_storage_drives_with_topology(
+            &self.disk_to_controller,
+            &self.controller_pcie,
+        )?;
+        self.last_drives = drives.clone();
+        self.last_updated = Some(Instant::now());
+        Ok(drives)
+    }
+}
+
 /// Probes `\\.\PhysicalDrive0..15`, fixed volume mappings, NVMe Identify/SMART telemetry,
 /// and SetupAPI PCIe link speeds.
 pub fn read_storage_drives() -> HalResult<Vec<StorageDriveInfo>> {
-    let volume_map = collect_volume_stats();
     let disk_to_controller = map_disks_to_parent_controllers();
     let controller_pcie = query_scsi_adapter_pcie_links();
+    read_storage_drives_with_topology(&disk_to_controller, &controller_pcie)
+}
+
+fn read_storage_drives_with_topology(
+    disk_to_controller: &HashMap<u32, String>,
+    controller_pcie: &HashMap<String, (Option<String>, Option<String>)>,
+) -> HalResult<Vec<StorageDriveInfo>> {
+    let volume_map = collect_volume_stats();
 
     let mut drives = Vec::new();
     for disk_number in 0..MAX_PHYSICAL_DRIVES {
@@ -1061,15 +1256,18 @@ pub fn read_storage_drives() -> HalResult<Vec<StorageDriveInfo>> {
             .or_else(|| send_nvme_query(handle.as_raw(), 2, 2, 0xFFFF_FFFF))
             .and_then(|log| parse_nvme_smart_log(&log));
 
-        let (temp_c, life_cycle_pct, health_status, power_on_hours) = match smart {
-            Some(s) => (
-                s.temp_c,
-                s.life_cycle_pct,
-                s.health_status,
-                s.power_on_hours,
-            ),
-            None => (None, None, HealthStatus::Unknown, None),
-        };
+        let (temp_c, life_cycle_pct, health_status, power_on_hours, host_reads_gb, host_writes_gb) =
+            match smart {
+                Some(s) => (
+                    s.temp_c,
+                    s.life_cycle_pct,
+                    s.health_status,
+                    s.power_on_hours,
+                    s.host_reads_gb,
+                    s.host_writes_gb,
+                ),
+                None => (None, None, HealthStatus::Unknown, None, None, None),
+            };
 
         let vol_stats = volume_map.get(&disk_number);
         let drive_letters = vol_stats
@@ -1107,6 +1305,8 @@ pub fn read_storage_drives() -> HalResult<Vec<StorageDriveInfo>> {
             used_gb,
             free_gb,
             used_pct,
+            host_reads_gb,
+            host_writes_gb,
         });
     }
 
@@ -1144,6 +1344,10 @@ mod tests {
         log[1..3].copy_from_slice(&318u16.to_le_bytes());
         // Percentage used: 3% -> 97% remaining
         log[5] = 3;
+        // Data Units Read = 2_097_152 -> 2_097_152 * 512_000 / 1024^3 = 1000 GB
+        log[32..48].copy_from_slice(&2_097_152u128.to_le_bytes());
+        // Data Units Written = 4_194_304 -> 2000 GB
+        log[48..64].copy_from_slice(&4_194_304u128.to_le_bytes());
         // Power on hours: 1234
         log[112..116].copy_from_slice(&1234u32.to_le_bytes());
 
@@ -1152,6 +1356,8 @@ mod tests {
         assert_eq!(smart.life_cycle_pct, Some(97));
         assert_eq!(smart.health_status, HealthStatus::Healthy);
         assert_eq!(smart.power_on_hours, Some(1234));
+        assert_eq!(smart.host_reads_gb, Some(1000));
+        assert_eq!(smart.host_writes_gb, Some(2000));
     }
 
     #[test]

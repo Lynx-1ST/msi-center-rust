@@ -3,17 +3,39 @@ import {
   Activity,
   Fan,
   Palette,
+  Settings,
   ShieldCheck,
   ShieldAlert,
   Cpu,
   Radio,
+  X,
 } from "lucide-react";
 import { api, isTauriRuntime } from "./api";
-import type { ServiceStatus, TabId } from "./types";
+import type { AutostartStatus, ServiceStatus, TabId, TempUnit, UserPrefs } from "./types";
 import { HardwareMonitoringTab } from "./components/HardwareMonitoringTab";
 import { CoolingWizardTab } from "./components/CoolingWizardTab";
 import { MysticLightTab } from "./components/MysticLightTab";
 import { SystemDiagnosisTab } from "./components/SystemDiagnosisTab";
+
+const PREFS_STORAGE_KEY = "msi_center_rust_prefs_v1";
+
+function loadUserPrefs(): UserPrefs {
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<UserPrefs>;
+      const tempUnit: TempUnit = parsed.tempUnit === "F" ? "F" : "C";
+      const pollMs =
+        parsed.pollMs === 1000 || parsed.pollMs === 2000 || parsed.pollMs === 5000
+          ? parsed.pollMs
+          : 1500;
+      return { tempUnit, pollMs };
+    }
+  } catch {
+    // Ignore storage parse error
+  }
+  return { tempUnit: "C", pollMs: 1500 };
+}
 
 interface NavItem {
   id: TabId;
@@ -53,6 +75,28 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>("monitoring");
   const [serviceStatus, setServiceStatus] = useState<ServiceStatus | null>(null);
   const [startingService, setStartingService] = useState(false);
+  const [prefs, setPrefs] = useState<UserPrefs>(loadUserPrefs);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
+  const [startMinimized, setStartMinimized] = useState(true);
+  const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // Ignore storage write error
+    }
+  }, [prefs]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    setSettingsMsg(null);
+    void api
+      .getAutostartStatus()
+      .then(setAutostart)
+      .catch((err) => setSettingsMsg(err instanceof Error ? err.message : String(err)));
+  }, [settingsOpen]);
 
   useEffect(() => {
     let mounted = true;
@@ -188,16 +232,221 @@ export default function App() {
               {startingService ? "Starting..." : "Start Service (Admin)"}
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="p-1.5 rounded-lg bg-[#1a1d26] border border-[#262b38] text-slate-300 hover:text-white hover:border-slate-500 cursor-pointer transition"
+            title="Settings & Autostart"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
         </div>
       </header>
 
       {/* Main Content */}
       <main className="flex-1 p-5 max-w-[1440px] w-full mx-auto">
-        {activeTab === "monitoring" && <HardwareMonitoringTab />}
-        {activeTab === "cooling" && <CoolingWizardTab />}
+        {activeTab === "monitoring" && (
+          <HardwareMonitoringTab tempUnit={prefs.tempUnit} pollMs={prefs.pollMs} />
+        )}
+        {activeTab === "cooling" && (
+          <CoolingWizardTab tempUnit={prefs.tempUnit} pollMs={prefs.pollMs} />
+        )}
         {activeTab === "mystic" && <MysticLightTab />}
-        {activeTab === "diagnosis" && <SystemDiagnosisTab />}
+        {activeTab === "diagnosis" && (
+          <SystemDiagnosisTab tempUnit={prefs.tempUnit} />
+        )}
       </main>
+
+      {/* Settings Modal */}
+      {settingsOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#1a1d26] border border-[#262b38] rounded-2xl w-full max-w-md p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  Application Settings
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Units, polling rate, Windows autostart &amp; driver status
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-[#262b38] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {settingsMsg && (
+              <div className="bg-indigo-500/10 border border-indigo-500/30 rounded-xl px-3 py-2 text-xs text-indigo-200">
+                {settingsMsg}
+              </div>
+            )}
+
+            <div className="space-y-3 text-xs">
+              {/* Temperature Unit */}
+              <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-3 flex items-center justify-between">
+                <span className="text-slate-300 font-medium">Temperature Unit</span>
+                <div className="flex gap-1 bg-[#1a1d26] p-1 rounded-lg border border-[#262b38]">
+                  {(["C", "F"] as const).map((u) => (
+                    <button
+                      key={u}
+                      type="button"
+                      onClick={() => setPrefs((p) => ({ ...p, tempUnit: u }))}
+                      className={`px-3 py-1 rounded-md font-semibold cursor-pointer ${
+                        prefs.tempUnit === u
+                          ? "bg-gradient-to-r from-[#e11d48] to-[#6366f1] text-white"
+                          : "text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      °{u}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Polling Rate */}
+              <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-3 flex items-center justify-between">
+                <span className="text-slate-300 font-medium">Telemetry Refresh</span>
+                <div className="flex gap-1 bg-[#1a1d26] p-1 rounded-lg border border-[#262b38]">
+                  {[1000, 1500, 2000, 5000].map((ms) => (
+                    <button
+                      key={ms}
+                      type="button"
+                      onClick={() => setPrefs((p) => ({ ...p, pollMs: ms }))}
+                      className={`px-2.5 py-1 rounded-md font-medium cursor-pointer tabular-nums ${
+                        prefs.pollMs === ms
+                          ? "bg-gradient-to-r from-[#e11d48] to-[#6366f1] text-white"
+                          : "text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {ms / 1000}s
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Elevated Service Task */}
+              <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-3 flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-slate-200 font-medium">
+                    Elevated Service Autostart
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Run msi-service at logon with Task Scheduler (no UAC prompt)
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!autostart) return;
+                    const next = !autostart.service_task_installed;
+                    try {
+                      await api.setServiceAutostart(next);
+                      setAutostart(await api.getAutostartStatus());
+                      setSettingsMsg(
+                        next
+                          ? "Installed elevated logon task for msi-service."
+                          : "Removed elevated logon task."
+                      );
+                    } catch (err) {
+                      setSettingsMsg(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  className={`px-3 py-1.5 rounded-lg font-medium cursor-pointer shrink-0 ${
+                    autostart?.service_task_installed
+                      ? "bg-emerald-500/20 border border-emerald-500/40 text-emerald-300"
+                      : "bg-[#1a1d26] border border-[#262b38] text-slate-300 hover:text-white"
+                  }`}
+                >
+                  {autostart?.service_task_installed ? "Enabled" : "Disabled"}
+                </button>
+              </div>
+
+              {/* UI Autostart */}
+              <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-3 space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-slate-200 font-medium">
+                      Start Dashboard with Windows
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Adds HKCU Run entry ({startMinimized ? "minimized to tray" : "visible"})
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!autostart) return;
+                      const next = !autostart.ui_autostart_enabled;
+                      try {
+                        await api.setUiAutostart(next, startMinimized);
+                        setAutostart(await api.getAutostartStatus());
+                        setSettingsMsg(
+                          next
+                            ? "Enabled Windows startup for Dashboard."
+                            : "Disabled Windows startup for Dashboard."
+                        );
+                      } catch (err) {
+                        setSettingsMsg(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                    className={`px-3 py-1.5 rounded-lg font-medium cursor-pointer shrink-0 ${
+                      autostart?.ui_autostart_enabled
+                        ? "bg-emerald-500/20 border border-emerald-500/40 text-emerald-300"
+                        : "bg-[#1a1d26] border border-[#262b38] text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    {autostart?.ui_autostart_enabled ? "Enabled" : "Disabled"}
+                  </button>
+                </div>
+                <label className="flex items-center gap-2 text-[11px] text-slate-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={startMinimized}
+                    onChange={(e) => setStartMinimized(e.target.checked)}
+                    className="accent-rose-500"
+                  />
+                  <span>Start minimized to System Tray (--minimized)</span>
+                </label>
+              </div>
+
+              {/* Driver & Version */}
+              <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-3 flex items-center justify-between text-[11px]">
+                <div className="space-y-0.5">
+                  <div className="text-slate-300 font-medium">
+                    PawnIO Kernel Driver:{" "}
+                    <span
+                      className={
+                        autostart?.pawnio_installed ? "text-emerald-300" : "text-amber-300"
+                      }
+                    >
+                      {autostart
+                        ? autostart.pawnio_installed
+                          ? "Installed"
+                          : "Missing"
+                        : "Checking..."}
+                    </span>
+                  </div>
+                  <div className="text-slate-500">
+                    Version {serviceStatus?.version ?? "0.2.0"}
+                  </div>
+                </div>
+                <a
+                  href="https://github.com/Lynx-1ST/msi-center-rust/releases"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-2.5 py-1 rounded-lg bg-[#1a1d26] border border-[#262b38] text-indigo-300 hover:text-white"
+                >
+                  Releases
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

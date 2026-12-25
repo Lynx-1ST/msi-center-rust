@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   Download,
   Edit3,
@@ -12,7 +13,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { api } from "../api";
+import { api, formatTemp } from "../api";
 import type {
   CoolingConfig,
   CoolingProfile,
@@ -20,7 +21,72 @@ import type {
   FanCurvePoint,
   HardwareSnapshot,
   SmartFanCurve,
+  TempUnit,
 } from "../types";
+
+function interpolateCurve(points: FanCurvePoint[], tempC: number): number {
+  if (points.length === 0) return 0;
+  if (tempC <= points[0].temp_c) return points[0].duty_pct;
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[i];
+    const p1 = points[i + 1];
+    if (tempC <= p1.temp_c) {
+      if (p1.temp_c <= p0.temp_c) return p1.duty_pct;
+      const ratio = (tempC - p0.temp_c) / (p1.temp_c - p0.temp_c);
+      return Math.round(p0.duty_pct + (p1.duty_pct - p0.duty_pct) * ratio);
+    }
+  }
+  return points[points.length - 1].duty_pct;
+}
+
+function computeFrozrDuty(
+  mode: CoolingProfile["frozr_ai"],
+  cpuTemp: number | null | undefined,
+  gpuTemp: number | null | undefined
+): number | null {
+  if (mode === "Off" || cpuTemp == null || gpuTemp == null) return null;
+  if (mode === "Performance") {
+    const c = interpolateCurve(
+      [
+        { temp_c: 65, duty_pct: 40 },
+        { temp_c: 80, duty_pct: 60 },
+        { temp_c: 90, duty_pct: 100 },
+      ],
+      cpuTemp
+    );
+    const g = interpolateCurve(
+      [
+        { temp_c: 60, duty_pct: 45 },
+        { temp_c: 70, duty_pct: 60 },
+        { temp_c: 75, duty_pct: 80 },
+      ],
+      gpuTemp
+    );
+    return Math.floor((c + g) / 2);
+  }
+  if (mode === "Silent") {
+    const c = interpolateCurve(
+      [
+        { temp_c: 85, duty_pct: 25 },
+        { temp_c: 95, duty_pct: 35 },
+        { temp_c: 100, duty_pct: 50 },
+      ],
+      cpuTemp
+    );
+    const g = interpolateCurve(
+      [
+        { temp_c: 55, duty_pct: 35 },
+        { temp_c: 65, duty_pct: 55 },
+        { temp_c: 75, duty_pct: 70 },
+      ],
+      gpuTemp
+    );
+    return Math.floor((c + g) / 2);
+  }
+  return cpuTemp > gpuTemp
+    ? interpolateCurve(mode.Customize.cpu_curve, cpuTemp)
+    : interpolateCurve(mode.Customize.gpu_curve, gpuTemp);
+}
 
 const FAN_LABELS = [
   "CPU1",
@@ -67,6 +133,7 @@ interface FanCurveModalProps {
   fanName: string;
   curve: SmartFanCurve;
   liveTempC?: number;
+  hideTempSource?: boolean;
   onSave: (curve: SmartFanCurve) => void;
   onClose: () => void;
 }
@@ -75,6 +142,7 @@ function FanCurveModal({
   fanName,
   curve,
   liveTempC,
+  hideTempSource = false,
   onSave,
   onClose,
 }: FanCurveModalProps) {
@@ -149,29 +217,31 @@ function FanCurveModal({
         </div>
 
         <div className="grid grid-cols-2 gap-3 text-xs">
-          <label className="flex items-center justify-between bg-[#12141a] border border-[#262b38] rounded-xl px-3 py-2">
-            <span className="text-slate-400">Temp Source</span>
-            <select
-              value={draft.temp_source}
-              onChange={(e) =>
-                setDraft((p) => ({ ...p, temp_source: e.target.value }))
-              }
-              className="bg-transparent text-white font-medium outline-none cursor-pointer"
-            >
-              <option value="CPU" className="bg-[#1a1d26]">
-                CPU
-              </option>
-              <option value="System" className="bg-[#1a1d26]">
-                System
-              </option>
-              <option value="MOS" className="bg-[#1a1d26]">
-                MOS
-              </option>
-              <option value="Chipset" className="bg-[#1a1d26]">
-                Chipset
-              </option>
-            </select>
-          </label>
+          {!hideTempSource && (
+            <label className="flex items-center justify-between bg-[#12141a] border border-[#262b38] rounded-xl px-3 py-2">
+              <span className="text-slate-400">Temp Source</span>
+              <select
+                value={draft.temp_source}
+                onChange={(e) =>
+                  setDraft((p) => ({ ...p, temp_source: e.target.value }))
+                }
+                className="bg-transparent text-white font-medium outline-none cursor-pointer"
+              >
+                <option value="CPU" className="bg-[#1a1d26]">
+                  CPU
+                </option>
+                <option value="System" className="bg-[#1a1d26]">
+                  System
+                </option>
+                <option value="MOS" className="bg-[#1a1d26]">
+                  MOS
+                </option>
+                <option value="Chipset" className="bg-[#1a1d26]">
+                  Chipset
+                </option>
+              </select>
+            </label>
+          )}
 
           <label className="flex items-center justify-between bg-[#12141a] border border-[#262b38] rounded-xl px-3 py-2">
             <span className="text-slate-400">Hysteresis (°C)</span>
@@ -328,24 +398,34 @@ function FanCurveModal({
   );
 }
 
-export function CoolingWizardTab() {
+export function CoolingWizardTab({
+  tempUnit = "C",
+  pollMs = 1500,
+}: {
+  tempUnit?: TempUnit;
+  pollMs?: number;
+}) {
   const [config, setConfig] = useState<CoolingConfig | null>(null);
   const [monitor, setMonitor] = useState<HardwareSnapshot | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
-  const [modalFanIdx, setModalFanIdx] = useState<number | null>(null);
+  const [modalTarget, setModalTarget] = useState<number | "gpu" | null>(null);
   const [coolerBoostRemaining, setCoolerBoostRemaining] = useState(0);
+  const [coolingConflicts, setCoolingConflicts] = useState<string[]>([]);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadInitial = useCallback(async () => {
     try {
-      const [cfg, hw] = await Promise.all([
+      const [cfg, hw, cb] = await Promise.all([
         api.getCoolingConfig(),
         api.getMonitor(),
+        api.getCoolerBoostStatus(),
       ]);
       setConfig(cfg);
       setMonitor(hw);
+      setCoolerBoostRemaining(cb.remaining_secs);
+      setCoolingConflicts(cb.cooling_conflicts ?? []);
     } catch (err) {
       setStatusBanner(err instanceof Error ? err.message : String(err));
     }
@@ -355,13 +435,21 @@ export function CoolingWizardTab() {
     void loadInitial();
     const id = window.setInterval(async () => {
       try {
-        setMonitor(await api.getMonitor());
+        const [hw, cb] = await Promise.all([
+          api.getMonitor(),
+          api.getCoolerBoostStatus(),
+        ]);
+        setMonitor(hw);
+        setCoolingConflicts(cb.cooling_conflicts ?? []);
+        if (cb.active && cb.remaining_secs > 0) {
+          setCoolerBoostRemaining(cb.remaining_secs);
+        }
       } catch {
         // Ignore poll error
       }
-    }, 1500);
+    }, pollMs);
     return () => window.clearInterval(id);
-  }, [loadInitial]);
+  }, [loadInitial, pollMs]);
 
   const coolerBoostActive = coolerBoostRemaining > 0;
 
@@ -563,9 +651,23 @@ export function CoolingWizardTab() {
 
   const frozrKind =
     typeof profile.frozr_ai === "string" ? profile.frozr_ai : "Customize";
+  const frozrTargetDuty = computeFrozrDuty(
+    profile.frozr_ai,
+    monitor?.cpu?.temp_c,
+    monitor?.gpu?.temp_c
+  );
 
   return (
     <div className="space-y-4">
+      {coolingConflicts.length > 0 && (
+        <div className="bg-amber-500/10 border border-amber-500/35 rounded-2xl px-4 py-3 text-xs text-amber-200 flex items-center gap-2.5">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>
+            Official MSI Cooling engine detected ({coolingConflicts.join(", ")}). Switch MSI
+            Center Cooling Wizard to BIOS/Default or close it to prevent fan PWM conflicts.
+          </span>
+        </div>
+      )}
       {/* Profile Bar */}
       <div className="bg-[#1a1d26] border border-[#262b38] rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -778,7 +880,7 @@ export function CoolingWizardTab() {
                         return { ...p, fans };
                       });
                     }
-                    setModalFanIdx(idx);
+                    setModalTarget(idx);
                   }}
                   className={`py-1 rounded-lg font-medium cursor-pointer ${
                     isSmart
@@ -843,7 +945,7 @@ export function CoolingWizardTab() {
               {isSmart && (
                 <button
                   type="button"
-                  onClick={() => setModalFanIdx(idx)}
+                  onClick={() => setModalTarget(idx)}
                   className="w-full py-1.5 rounded-xl text-[11px] font-medium bg-[#12141a] border border-[#262b38] text-indigo-300 hover:border-indigo-500/50 flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Sliders className="w-3 h-3" />
@@ -872,8 +974,10 @@ export function CoolingWizardTab() {
                 FROZR AI Cooling
               </h3>
             </div>
-            <span className="text-[11px] text-slate-400">
-              CPU + GPU Thermal Sync
+            <span className="text-[11px] text-slate-400 tabular-nums">
+              {frozrTargetDuty != null
+                ? `Live Target: ${frozrTargetDuty}%`
+                : "CPU + GPU Thermal Sync"}
             </span>
           </div>
 
@@ -1035,7 +1139,7 @@ export function CoolingWizardTab() {
               </h3>
             </div>
             <span className="text-xs text-slate-400 tabular-nums">
-              {monitor?.gpu ? `${monitor.gpu.temp_c} °C` : "-- °C"}
+              {monitor?.gpu ? formatTemp(monitor.gpu.temp_c, tempUnit) : `-- °${tempUnit}`}
             </span>
           </div>
 
@@ -1106,6 +1210,17 @@ export function CoolingWizardTab() {
             </div>
           </div>
 
+          {!profile.gpu.zero_frozr && (
+            <button
+              type="button"
+              onClick={() => setModalTarget("gpu")}
+              className="w-full py-1.5 rounded-xl text-xs font-medium bg-[#12141a] border border-[#262b38] text-indigo-300 hover:border-indigo-500/50 flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              <span>Edit GPU Software Fan Curve</span>
+            </button>
+          )}
+
           {monitor?.gpu && monitor.gpu.fans.length > 0 && (
             <div className="flex flex-wrap gap-2">
               {monitor.gpu.fans.map((f) => (
@@ -1124,12 +1239,32 @@ export function CoolingWizardTab() {
         </div>
       </div>
 
-      {/* Smart Fan Curve Modal */}
-      {modalFanIdx !== null && (() => {
+      {/* Smart Fan / GPU Curve Modal */}
+      {modalTarget === "gpu" && (
+        <FanCurveModal
+          fanName="NVIDIA GPU Software Curve"
+          curve={{
+            temp_source: "GPU",
+            points: profile.gpu.software_curve,
+            hysteresis_c: 2,
+          }}
+          liveTempC={monitor?.gpu?.temp_c ?? undefined}
+          hideTempSource
+          onClose={() => setModalTarget(null)}
+          onSave={(newCurve) => {
+            updateActiveProfile((p) => ({
+              ...p,
+              gpu: { ...p.gpu, software_curve: newCurve.points },
+            }));
+            setModalTarget(null);
+          }}
+        />
+      )}
+      {typeof modalTarget === "number" && (() => {
         const activeCurve =
-          typeof profile.fans[modalFanIdx] === "object" &&
-          "Smart" in (profile.fans[modalFanIdx] as object)
-            ? (profile.fans[modalFanIdx] as { Smart: SmartFanCurve }).Smart
+          typeof profile.fans[modalTarget] === "object" &&
+          "Smart" in (profile.fans[modalTarget] as object)
+            ? (profile.fans[modalTarget] as { Smart: SmartFanCurve }).Smart
             : DEFAULT_SMART_CURVE;
         const src = activeCurve.temp_source.toUpperCase();
         const modalLiveTemp =
@@ -1144,17 +1279,17 @@ export function CoolingWizardTab() {
                   : monitor?.cpu?.temp_c ?? undefined;
         return (
           <FanCurveModal
-            fanName={FAN_LABELS[modalFanIdx]}
+            fanName={FAN_LABELS[modalTarget]}
             curve={activeCurve}
             liveTempC={modalLiveTemp ?? monitor?.cpu?.temp_c ?? undefined}
-            onClose={() => setModalFanIdx(null)}
+            onClose={() => setModalTarget(null)}
             onSave={(newCurve) => {
               updateActiveProfile((p) => {
                 const fans = [...p.fans];
-                fans[modalFanIdx] = { Smart: newCurve };
+                fans[modalTarget] = { Smart: newCurve };
                 return { ...p, fans };
               });
-              setModalFanIdx(null);
+              setModalTarget(null);
             }}
           />
         );

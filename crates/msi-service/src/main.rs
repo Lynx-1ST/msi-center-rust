@@ -14,7 +14,7 @@ use msi_core::ipc::{
     load_mystic_light_config, save_cooling_config, save_mystic_light_config,
 };
 use msi_core::mystic_light::{self, MysticLightConfig};
-use msi_core::{HardwareSnapshot, collect_hardware_snapshot};
+use msi_core::{HardwareSnapshot, TelemetryCollector};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
     LocalFree, TRUE,
@@ -93,6 +93,7 @@ struct ServiceState {
     config_dir: PathBuf,
     cooling: CoolingConfig,
     mystic_light: MysticLightConfig,
+    collector: Arc<Mutex<TelemetryCollector>>,
     cached_monitor: HardwareSnapshot,
     fan_control_active: bool,
     gpu_fan_control_active: bool,
@@ -109,12 +110,17 @@ impl ServiceState {
     fn new(config_dir: PathBuf) -> Self {
         let cooling = load_cooling_config(&config_dir);
         let mystic_light = load_mystic_light_config(&config_dir);
-        let cached_monitor = collect_hardware_snapshot();
+        let collector = Arc::new(Mutex::new(TelemetryCollector::new()));
+        let cached_monitor = collector
+            .lock()
+            .map(|mut c| c.collect_hardware_snapshot())
+            .unwrap_or_else(|_| msi_core::collect_hardware_snapshot());
 
         Self {
             config_dir,
             cooling,
             mystic_light,
+            collector,
             cached_monitor,
             fan_control_active: false,
             gpu_fan_control_active: false,
@@ -432,8 +438,16 @@ fn handle_request(state: &Arc<Mutex<ServiceState>>, req: ServiceRequest) -> Serv
             };
             ServiceResponse::ok_json(&guard.cached_monitor)
         }
-        ServiceRequest::GetDiagnosis => {
-            let diag = msi_core::collect_system_diagnosis();
+        ServiceRequest::GetDiagnosis | ServiceRequest::RefreshDiagnosis => {
+            let force = matches!(req, ServiceRequest::RefreshDiagnosis);
+            let collector = match state.lock() {
+                Ok(g) => Arc::clone(&g.collector),
+                Err(_) => return ServiceResponse::err("service state lock poisoned"),
+            };
+            let diag = match collector.lock() {
+                Ok(mut c) => c.collect_system_diagnosis(force),
+                Err(_) => return ServiceResponse::err("telemetry collector lock poisoned"),
+            };
             ServiceResponse::ok_json(&diag)
         }
         ServiceRequest::FreeMemory => match msi_core::free_up_memory() {
@@ -641,6 +655,22 @@ fn handle_request(state: &Arc<Mutex<ServiceState>>, req: ServiceRequest) -> Serv
             }
             ServiceResponse::ok_empty()
         }
+        ServiceRequest::GetCoolerBoostStatus => {
+            let remaining_secs = match state.lock() {
+                Ok(g) => g
+                    .cooler_boost_until
+                    .and_then(|d| d.checked_duration_since(Instant::now()))
+                    .map(|d| d.as_secs().max(1))
+                    .unwrap_or(0),
+                Err(_) => return ServiceResponse::err("service state lock poisoned"),
+            };
+            let cooling_conflicts = msi_core::detect_conflicting_cooling_processes();
+            ServiceResponse::ok_json(&serde_json::json!({
+                "active": remaining_secs > 0,
+                "remaining_secs": remaining_secs,
+                "cooling_conflicts": cooling_conflicts,
+            }))
+        }
         ServiceRequest::GetMysticLightConfig => {
             let guard = match state.lock() {
                 Ok(g) => g,
@@ -704,11 +734,35 @@ fn handle_request(state: &Arc<Mutex<ServiceState>>, req: ServiceRequest) -> Serv
             let probe = msi_core::probe_rgb_devices();
             ServiceResponse::ok_json(&probe)
         }
+        ServiceRequest::StopMsiMysticLight => match msi_core::stop_msi_mystic_light_services() {
+            Ok(msg) => ServiceResponse::ok_json(&msg),
+            Err(err) => ServiceResponse::err(err),
+        },
+        ServiceRequest::GetAutostartStatus => {
+            let status = msi_core::query_autostart_status();
+            ServiceResponse::ok_json(&status)
+        }
+        ServiceRequest::SetServiceAutostart {
+            enable,
+            service_exe,
+        } => {
+            match msi_core::set_service_autostart_task(enable, Path::new(&service_exe)) {
+                Ok(()) => ServiceResponse::ok_empty(),
+                Err(err) => ServiceResponse::err(err),
+            }
+        }
     }
 }
 
 fn background_tick(state: &Arc<Mutex<ServiceState>>) {
-    let snap = collect_hardware_snapshot();
+    let collector = match state.lock() {
+        Ok(g) => Arc::clone(&g.collector),
+        Err(_) => return,
+    };
+    let snap = match collector.lock() {
+        Ok(mut c) => c.collect_hardware_snapshot(),
+        Err(_) => return,
+    };
 
     let mut expired_cooler_boost = false;
     let mut expired_restore_zero_frozr = true;

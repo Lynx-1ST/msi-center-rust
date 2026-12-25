@@ -98,6 +98,14 @@ struct NvmlUtilization {
     memory: u32,
 }
 
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
 // ---------------------------------------------------------------------------
 // Public output types
 // ---------------------------------------------------------------------------
@@ -151,7 +159,7 @@ struct NvI2cInfoV3 {
 }
 
 /// Snapshot of NVIDIA GPU telemetry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GpuTelemetry {
     pub name: String,
     pub core_clock_mhz: u32,
@@ -160,6 +168,9 @@ pub struct GpuTelemetry {
     pub usage_pct: u32,
     pub fans: Vec<GpuFanReading>,
     pub backend: String,
+    pub power_watts: Option<f32>,
+    pub vram_used_mb: Option<u32>,
+    pub vram_total_mb: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -192,6 +203,9 @@ type NvmlDeviceGetClockInfoFn =
 type NvmlDeviceGetUtilizationRatesFn =
     unsafe extern "C" fn(device: *mut c_void, utilization: *mut NvmlUtilization) -> i32;
 type NvmlDeviceGetFanSpeedFn = unsafe extern "C" fn(device: *mut c_void, speed: *mut u32) -> i32;
+type NvmlDeviceGetPowerUsageFn = unsafe extern "C" fn(device: *mut c_void, power_mw: *mut u32) -> i32;
+type NvmlDeviceGetMemoryInfoFn =
+    unsafe extern "C" fn(device: *mut c_void, memory: *mut NvmlMemory) -> i32;
 
 // ---------------------------------------------------------------------------
 // RAII library sessions
@@ -592,6 +606,8 @@ struct NvmlSession {
     get_clock: Option<NvmlDeviceGetClockInfoFn>,
     get_util: Option<NvmlDeviceGetUtilizationRatesFn>,
     get_fan: Option<NvmlDeviceGetFanSpeedFn>,
+    get_power: Option<NvmlDeviceGetPowerUsageFn>,
+    get_memory: Option<NvmlDeviceGetMemoryInfoFn>,
 }
 
 impl NvmlSession {
@@ -633,13 +649,15 @@ impl NvmlSession {
         }
 
         // SAFETY: Symbol lookups match the documented `nvml.dll` C signatures.
-        let (get_name, get_temp, get_clock, get_util, get_fan) = unsafe {
+        let (get_name, get_temp, get_clock, get_util, get_fan, get_power, get_memory) = unsafe {
             (
                 lib.get::<NvmlDeviceGetNameFn>(b"nvmlDeviceGetName\0").ok(),
                 lib.get::<NvmlDeviceGetTemperatureFn>(b"nvmlDeviceGetTemperature\0").ok(),
                 lib.get::<NvmlDeviceGetClockInfoFn>(b"nvmlDeviceGetClockInfo\0").ok(),
                 lib.get::<NvmlDeviceGetUtilizationRatesFn>(b"nvmlDeviceGetUtilizationRates\0").ok(),
                 lib.get::<NvmlDeviceGetFanSpeedFn>(b"nvmlDeviceGetFanSpeed\0").ok(),
+                lib.get::<NvmlDeviceGetPowerUsageFn>(b"nvmlDeviceGetPowerUsage\0").ok(),
+                lib.get::<NvmlDeviceGetMemoryInfoFn>(b"nvmlDeviceGetMemoryInfo\0").ok(),
             )
         };
 
@@ -652,6 +670,8 @@ impl NvmlSession {
             get_clock,
             get_util,
             get_fan,
+            get_power,
+            get_memory,
         })
     }
 
@@ -699,6 +719,28 @@ impl NvmlSession {
         let rc = unsafe { f(self.device, &mut pct) };
         (rc == NVML_SUCCESS).then_some(pct.min(100))
     }
+
+    fn power_watts(&self) -> Option<f32> {
+        let f = self.get_power?;
+        let mut power_mw = 0u32;
+        // SAFETY: `self.device` is valid and `power_mw` is a valid out-parameter.
+        let rc = unsafe { f(self.device, &mut power_mw) };
+        (rc == NVML_SUCCESS).then_some((power_mw as f32 / 100.0).round() / 10.0)
+    }
+
+    fn vram_mb(&self) -> Option<(u32, u32)> {
+        let f = self.get_memory?;
+        let mut mem = NvmlMemory::default();
+        // SAFETY: `self.device` is valid and `mem` is a valid `#[repr(C)]` struct.
+        let rc = unsafe { f(self.device, &mut mem) };
+        if rc != NVML_SUCCESS || mem.total == 0 {
+            return None;
+        }
+        Some((
+            (mem.used / (1024 * 1024)) as u32,
+            (mem.total / (1024 * 1024)) as u32,
+        ))
+    }
 }
 
 impl Drop for NvmlSession {
@@ -714,21 +756,22 @@ impl Drop for NvmlSession {
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/// Reads telemetry for the primary NVIDIA GPU using `nvapi64.dll` with an
-/// automatic `nvml.dll` fallback for any unavailable or failing metric.
-pub fn read_gpu_telemetry() -> HalResult<GpuTelemetry> {
+fn collect_gpu_telemetry(
+    nvapi: Option<(&NvApiSession, *mut c_void)>,
+    nvml: Option<&NvmlSession>,
+) -> HalResult<GpuTelemetry> {
     let mut name: Option<String> = None;
     let mut clocks: Option<(u32, u32)> = None;
     let mut temp_c: Option<i32> = None;
     let mut usage_pct: Option<u32> = None;
     let mut fans: Option<Vec<GpuFanReading>> = None;
-    let mut used_nvapi = false;
-    let mut used_nvml = false;
+    let mut power_watts: Option<f32> = None;
+    let mut vram_used_mb: Option<u32> = None;
+    let mut vram_total_mb: Option<u32> = None;
+    let used_nvapi = nvapi.is_some();
+    let used_nvml = nvml.is_some();
 
-    if let Ok(nvapi) = NvApiSession::open()
-        && let Ok(gpu) = nvapi.first_physical_gpu()
-    {
-        used_nvapi = true;
+    if let Some((nvapi, gpu)) = nvapi {
         name = nvapi.gpu_name(gpu);
         clocks = nvapi.gpu_clocks_mhz(gpu);
         temp_c = nvapi.gpu_temp_c(gpu);
@@ -736,14 +779,7 @@ pub fn read_gpu_telemetry() -> HalResult<GpuTelemetry> {
         fans = nvapi.gpu_fans(gpu);
     }
 
-    let need_fallback = name.is_none()
-        || clocks.is_none()
-        || temp_c.is_none()
-        || usage_pct.is_none()
-        || fans.is_none();
-
-    if need_fallback && let Ok(nvml) = NvmlSession::open() {
-        used_nvml = true;
+    if let Some(nvml) = nvml {
         if name.is_none() {
             name = nvml.name();
         }
@@ -769,6 +805,11 @@ pub fn read_gpu_telemetry() -> HalResult<GpuTelemetry> {
                 duty_pct,
                 zero_frozr_enabled: None,
             }]);
+        }
+        power_watts = nvml.power_watts();
+        if let Some((used, total)) = nvml.vram_mb() {
+            vram_used_mb = Some(used);
+            vram_total_mb = Some(total);
         }
     }
 
@@ -796,7 +837,70 @@ pub fn read_gpu_telemetry() -> HalResult<GpuTelemetry> {
         usage_pct: usage_pct.unwrap_or(0),
         fans: fans.unwrap_or_default(),
         backend,
+        power_watts,
+        vram_used_mb,
+        vram_total_mb,
     })
+}
+
+/// Persistent GPU telemetry monitor reusing `nvapi64.dll` and `nvml.dll` handles across ticks.
+pub struct GpuMonitor {
+    nvapi: Option<(NvApiSession, *mut c_void)>,
+    nvml: Option<NvmlSession>,
+    probed: bool,
+}
+
+// SAFETY: `GpuMonitor` owns its NVAPI/NVML handles and is accessed exclusively via `&mut self`.
+unsafe impl Send for GpuMonitor {}
+
+impl Default for GpuMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuMonitor {
+    /// Creates a lazily initialized persistent GPU monitor.
+    pub fn new() -> Self {
+        Self {
+            nvapi: None,
+            nvml: None,
+            probed: false,
+        }
+    }
+
+    fn ensure_sessions(&mut self) {
+        if !self.probed {
+            self.probed = true;
+            if let Ok(session) = NvApiSession::open()
+                && let Ok(gpu) = session.first_physical_gpu()
+            {
+                self.nvapi = Some((session, gpu));
+            }
+            self.nvml = NvmlSession::open().ok();
+        }
+    }
+
+    /// Reads GPU telemetry using persistent NVAPI + NVML sessions without reloading DLLs.
+    pub fn read_telemetry(&mut self) -> HalResult<GpuTelemetry> {
+        self.ensure_sessions();
+        let nvapi_ref = self.nvapi.as_ref().map(|(s, g)| (s, *g));
+        let nvml_ref = self.nvml.as_ref();
+        collect_gpu_telemetry(nvapi_ref, nvml_ref)
+    }
+}
+
+/// Reads telemetry for the primary NVIDIA GPU using `nvapi64.dll` with `nvml.dll`
+/// for power/VRAM and automatic fallback for any unavailable metric.
+pub fn read_gpu_telemetry() -> HalResult<GpuTelemetry> {
+    let nvapi_pair = NvApiSession::open()
+        .ok()
+        .and_then(|s| s.first_physical_gpu().ok().map(|g| (s, g)));
+    let nvml = NvmlSession::open().ok();
+    collect_gpu_telemetry(
+        nvapi_pair.as_ref().map(|(s, g)| (s, *g)),
+        nvml.as_ref(),
+    )
 }
 
 /// Restores VBIOS automatic fan control / Zero Frozr on the primary NVIDIA GPU.
@@ -1217,6 +1321,7 @@ mod tests {
     #[test]
     fn nvml_utilization_layout_is_8_bytes() {
         assert_eq!(std::mem::size_of::<NvmlUtilization>(), 8);
+        assert_eq!(std::mem::size_of::<NvmlMemory>(), 24);
     }
 
     #[test]

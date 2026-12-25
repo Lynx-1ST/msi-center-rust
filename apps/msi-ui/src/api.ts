@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ApplyRgbReport,
+  AutostartStatus,
+  CoolerBoostStatus,
   CoolingConfig,
   CoolingProfile,
   FanControlMode,
@@ -11,7 +13,20 @@ import type {
   RgbProbeSnapshot,
   ServiceStatus,
   SystemDiagnosisSnapshot,
+  TempUnit,
 } from "./types";
+
+export function formatTemp(celsius: number | null | undefined, unit: TempUnit): string {
+  if (celsius == null || Number.isNaN(celsius)) return "--";
+  const val = unit === "F" ? (celsius * 9) / 5 + 32 : celsius;
+  return `${val.toFixed(1)} °${unit}`;
+}
+
+export function formatTempShort(celsius: number | null | undefined, unit: TempUnit): string {
+  if (celsius == null || Number.isNaN(celsius)) return "--";
+  const val = unit === "F" ? (celsius * 9) / 5 + 32 : celsius;
+  return `${Math.round(val)}°${unit}`;
+}
 
 declare global {
   interface Window {
@@ -150,6 +165,9 @@ function getMockMonitor(): HardwareSnapshot {
         },
       ],
       backend: "NVAPI (Mock)",
+      power_watts: Math.round(85 + wave * 25),
+      vram_used_mb: 3420,
+      vram_total_mb: 10240,
     },
     gpu_error: null,
     superio: {
@@ -194,6 +212,8 @@ function getMockMonitor(): HardwareSnapshot {
         used_gb: 842.4,
         free_gb: 1020.6,
         used_pct: 45,
+        host_reads_gb: 18420,
+        host_writes_gb: 12350,
       },
       {
         disk_number: 1,
@@ -212,6 +232,8 @@ function getMockMonitor(): HardwareSnapshot {
         used_gb: 1940.2,
         free_gb: 1785.8,
         used_pct: 52,
+        host_reads_gb: 9120,
+        host_writes_gb: 5410,
       },
     ],
     storage_error: null,
@@ -252,7 +274,7 @@ export const api = {
       running: false,
       elevated: false,
       mode: "Browser Preview (Mock)",
-      version: "0.1.4",
+      version: "0.2.0",
     })),
 
   startElevatedService: (): Promise<void> =>
@@ -263,6 +285,9 @@ export const api = {
 
   getDiagnosis: (): Promise<SystemDiagnosisSnapshot> =>
     callCommand("get_diagnosis", undefined, getMockDiagnosis),
+
+  refreshDiagnosis: (): Promise<SystemDiagnosisSnapshot> =>
+    callCommand("refresh_diagnosis", undefined, getMockDiagnosis),
 
   freeMemory: (): Promise<MemoryCleanupResult> =>
     callCommand("free_memory", undefined, () => ({
@@ -321,6 +346,13 @@ export const api = {
     callCommand("set_gpu_cooler_boost", { enable }, () => {
       mockCoolerBoost = enable;
     }),
+
+  getCoolerBoostStatus: (): Promise<CoolerBoostStatus> =>
+    callCommand("get_cooler_boost_status", undefined, () => ({
+      active: mockCoolerBoost,
+      remaining_secs: mockCoolerBoost ? 30 : 0,
+      cooling_conflicts: [],
+    })),
 
   getMysticLightConfig: (): Promise<MysticLightConfig> =>
     callCommand("get_mystic_light_config", undefined, () =>
@@ -387,4 +419,20 @@ export const api = {
       dram_error: null,
       conflicts: [],
     })),
+
+  stopMsiMysticLight: (): Promise<string> =>
+    callCommand("stop_msi_mystic_light", undefined, () => "Stopped mock MSI Mystic Light"),
+
+  getAutostartStatus: (): Promise<AutostartStatus> =>
+    callCommand("get_autostart_status", undefined, () => ({
+      service_task_installed: false,
+      ui_autostart_enabled: false,
+      pawnio_installed: true,
+    })),
+
+  setServiceAutostart: (enable: boolean): Promise<void> =>
+    callCommand("set_service_autostart", { enable }, () => undefined),
+
+  setUiAutostart: (enable: boolean, minimized: boolean): Promise<void> =>
+    callCommand("set_ui_autostart", { enable, minimized }, () => undefined),
 };

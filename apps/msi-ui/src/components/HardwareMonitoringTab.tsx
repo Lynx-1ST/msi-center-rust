@@ -5,12 +5,94 @@ import {
   Fan,
   HardDrive,
   MemoryStick,
+  RotateCcw,
   Sparkles,
   Thermometer,
   AlertTriangle,
+  Zap,
 } from "lucide-react";
-import { api } from "../api";
-import type { HardwareSnapshot, MemoryCleanupResult } from "../types";
+import { api, formatTemp } from "../api";
+import type { HardwareSnapshot, MemoryCleanupResult, TempUnit } from "../types";
+
+const MAX_HISTORY = 60;
+
+interface MinMaxStat {
+  min: number;
+  max: number;
+}
+
+interface TelemetryHistory {
+  cpuTemp: number[];
+  gpuTemp: number[];
+  cpuFreq: number[];
+  gpuClock: number[];
+  cpuTempStats: MinMaxStat | null;
+  gpuTempStats: MinMaxStat | null;
+  cpuFreqStats: MinMaxStat | null;
+  gpuClockStats: MinMaxStat | null;
+}
+
+const EMPTY_HISTORY: TelemetryHistory = {
+  cpuTemp: [],
+  gpuTemp: [],
+  cpuFreq: [],
+  gpuClock: [],
+  cpuTempStats: null,
+  gpuTempStats: null,
+  cpuFreqStats: null,
+  gpuClockStats: null,
+};
+
+function updateMinMax(prev: MinMaxStat | null, val: number): MinMaxStat {
+  if (!prev) return { min: val, max: val };
+  return { min: Math.min(prev.min, val), max: Math.max(prev.max, val) };
+}
+
+function appendSample(arr: number[], val: number): number[] {
+  const next = [...arr, val];
+  return next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
+}
+
+function Sparkline({
+  values,
+  color,
+  minBound,
+  maxBound,
+}: {
+  values: number[];
+  color: string;
+  minBound?: number;
+  maxBound?: number;
+}) {
+  if (values.length < 2) {
+    return <div className="h-7 flex items-center text-[10px] text-slate-600">Collecting...</div>;
+  }
+  const w = 140;
+  const h = 28;
+  const lo = minBound ?? Math.min(...values);
+  const hi = maxBound ?? Math.max(...values);
+  const span = Math.max(1, hi - lo);
+  const pts = values
+    .map((v, i) => {
+      const x = (i / (values.length - 1)) * w;
+      const y = h - 2 - ((v - lo) / span) * (h - 4);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-7 overflow-visible">
+      <polyline
+        fill="none"
+        stroke={color}
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        points={pts}
+      />
+    </svg>
+  );
+}
 
 interface CircularGaugeProps {
   label: string;
@@ -86,17 +168,40 @@ function CircularGauge({
   );
 }
 
-export function HardwareMonitoringTab() {
+export function HardwareMonitoringTab({
+  tempUnit = "C",
+  pollMs = 1500,
+}: {
+  tempUnit?: TempUnit;
+  pollMs?: number;
+}) {
   const [snapshot, setSnapshot] = useState<HardwareSnapshot | null>(null);
   const [cleanupResult, setCleanupResult] =
     useState<MemoryCleanupResult | null>(null);
   const [freeing, setFreeing] = useState(false);
+  const [history, setHistory] = useState<TelemetryHistory>(EMPTY_HISTORY);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const fetchMonitor = useCallback(async () => {
     try {
       const data = await api.getMonitor();
       setSnapshot(data);
+      setHistory((prev) => {
+        const cpuT = data.cpu?.temp_c;
+        const gpuT = data.gpu?.temp_c;
+        const cpuF = data.cpu?.freq_mhz;
+        const gpuC = data.gpu?.core_clock_mhz;
+        return {
+          cpuTemp: cpuT != null ? appendSample(prev.cpuTemp, cpuT) : prev.cpuTemp,
+          gpuTemp: gpuT != null ? appendSample(prev.gpuTemp, gpuT) : prev.gpuTemp,
+          cpuFreq: cpuF != null ? appendSample(prev.cpuFreq, cpuF) : prev.cpuFreq,
+          gpuClock: gpuC != null ? appendSample(prev.gpuClock, gpuC) : prev.gpuClock,
+          cpuTempStats: cpuT != null ? updateMinMax(prev.cpuTempStats, cpuT) : prev.cpuTempStats,
+          gpuTempStats: gpuT != null ? updateMinMax(prev.gpuTempStats, gpuT) : prev.gpuTempStats,
+          cpuFreqStats: cpuF != null ? updateMinMax(prev.cpuFreqStats, cpuF) : prev.cpuFreqStats,
+          gpuClockStats: gpuC != null ? updateMinMax(prev.gpuClockStats, gpuC) : prev.gpuClockStats,
+        };
+      });
       setErrorMsg(null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -105,9 +210,9 @@ export function HardwareMonitoringTab() {
 
   useEffect(() => {
     void fetchMonitor();
-    const id = window.setInterval(fetchMonitor, 1500);
+    const id = window.setInterval(fetchMonitor, pollMs);
     return () => window.clearInterval(id);
-  }, [fetchMonitor]);
+  }, [fetchMonitor, pollMs]);
 
   const handleFreeMemory = async () => {
     setFreeing(true);
@@ -124,7 +229,7 @@ export function HardwareMonitoringTab() {
   const cpu = snapshot?.cpu;
   const gpu = snapshot?.gpu;
   const superio = snapshot?.superio;
-  const primaryDrive = snapshot?.storage?.[0];
+  const drives = snapshot?.storage ?? [];
 
   const cpuFreqMhz = cpu?.freq_mhz ?? 0;
   const cpuFreqPct = Math.min(100, (cpuFreqMhz / 6000) * 100);
@@ -134,12 +239,11 @@ export function HardwareMonitoringTab() {
   const cpuTempPct = Math.min(100, (cpuTemp / 100) * 100);
   const gpuUsage = gpu?.usage_pct ?? 0;
 
-  const findTemp = (keyword: string) =>
-    superio?.temps.find((t) =>
-      t.name.toLowerCase().includes(keyword.toLowerCase())
-    );
-  const sysTemp = findTemp("sys");
-  const mosTemp = findTemp("mos");
+  const displayTempVal = (c: number | null | undefined) => {
+    if (c == null || Number.isNaN(c)) return "--";
+    const val = tempUnit === "F" ? (c * 9) / 5 + 32 : c;
+    return val.toFixed(1);
+  };
 
   const warnings = [
     snapshot?.cpu_error && `CPU: ${snapshot.cpu_error}`,
@@ -216,8 +320,8 @@ export function HardwareMonitoringTab() {
           />
           <CircularGauge
             label="CPU Temperature"
-            valueText={cpu?.temp_c != null ? `${cpuTemp.toFixed(1)}` : "--"}
-            unit="°C"
+            valueText={displayTempVal(cpu?.temp_c)}
+            unit={`°${tempUnit}`}
             sublabel={cpu?.temp_source ?? "PawnIO SMU"}
             percent={cpuTempPct}
           />
@@ -242,21 +346,21 @@ export function HardwareMonitoringTab() {
             <div className="grid grid-cols-2 gap-2.5 text-xs">
               <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-2.5 flex items-center justify-between">
                 <span className="text-slate-400 flex items-center gap-1.5">
-                  <HardDrive className="w-3.5 h-3.5 text-rose-400" />
-                  SSD ({primaryDrive?.drive_letters[0] ?? "C:"})
-                </span>
-                <span className="font-semibold text-white tabular-nums">
-                  {primaryDrive ? `${primaryDrive.used_pct}%` : "--"}
-                </span>
-              </div>
-
-              <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-2.5 flex items-center justify-between">
-                <span className="text-slate-400 flex items-center gap-1.5">
                   <Cpu className="w-3.5 h-3.5 text-indigo-400" />
                   CPU Usage
                 </span>
                 <span className="font-semibold text-white tabular-nums">
                   {cpu ? `${cpu.usage_pct.toFixed(1)}%` : "--"}
+                </span>
+              </div>
+
+              <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-2.5 flex items-center justify-between">
+                <span className="text-slate-400 flex items-center gap-1.5">
+                  <Zap className="w-3.5 h-3.5 text-amber-400" />
+                  GPU Power
+                </span>
+                <span className="font-semibold text-white tabular-nums">
+                  {gpu?.power_watts != null ? `${gpu.power_watts.toFixed(1)} W` : "--"}
                 </span>
               </div>
 
@@ -276,24 +380,62 @@ export function HardwareMonitoringTab() {
                   GPU Temp
                 </span>
                 <span className="font-semibold text-white tabular-nums">
-                  {gpu ? `${gpu.temp_c} °C` : "--"}
+                  {gpu ? formatTemp(gpu.temp_c, tempUnit) : "--"}
                 </span>
               </div>
 
-              <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-2.5 flex items-center justify-between">
-                <span className="text-slate-400">System Temp</span>
-                <span className="font-semibold text-white tabular-nums">
-                  {sysTemp ? `${sysTemp.celsius.toFixed(1)} °C` : "--"}
+              <div className="col-span-2 bg-[#12141a] border border-[#262b38] rounded-xl p-2.5 flex items-center justify-between">
+                <span className="text-slate-400 flex items-center gap-1.5">
+                  <MemoryStick className="w-3.5 h-3.5 text-rose-400" />
+                  GPU VRAM Usage
                 </span>
-              </div>
-
-              <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-2.5 flex items-center justify-between">
-                <span className="text-slate-400">MOS Temp</span>
                 <span className="font-semibold text-white tabular-nums">
-                  {mosTemp ? `${mosTemp.celsius.toFixed(1)} °C` : "--"}
+                  {gpu?.vram_used_mb != null && gpu?.vram_total_mb != null
+                    ? `${(gpu.vram_used_mb / 1024).toFixed(1)} / ${(gpu.vram_total_mb / 1024).toFixed(1)} GB`
+                    : "--"}
                 </span>
               </div>
             </div>
+
+            {/* All Super I/O Board Temperatures */}
+            {superio && superio.temps.length > 0 && (
+              <div className="pt-1 border-t border-[#262b38] grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+                {superio.temps.map((t) => (
+                  <div
+                    key={`${t.ec_page}-${t.ec_reg}`}
+                    className="bg-[#12141a] border border-[#262b38] rounded-xl px-2.5 py-1.5 flex items-center justify-between"
+                  >
+                    <span className="text-slate-400 truncate pr-1">{t.name}</span>
+                    <span className="font-semibold text-white tabular-nums shrink-0">
+                      {formatTemp(t.celsius, tempUnit)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* All SSD Drives */}
+            {drives.length > 0 && (
+              <div className="pt-1 border-t border-[#262b38] space-y-1.5 text-xs">
+                {drives.map((d) => (
+                  <div
+                    key={`${d.disk_number}-${d.serial_number}`}
+                    className="bg-[#12141a] border border-[#262b38] rounded-xl px-3 py-2 flex items-center justify-between gap-2 tabular-nums"
+                  >
+                    <span className="text-slate-300 flex items-center gap-1.5 truncate">
+                      <HardDrive className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                      <span className="truncate">
+                        {d.drive_letters.join(", ") || `Disk ${d.disk_number}`} &bull; {d.model}
+                      </span>
+                    </span>
+                    <span className="text-white font-semibold shrink-0">
+                      {d.used_pct}%
+                      {d.temp_c != null ? ` • ${formatTemp(d.temp_c, tempUnit)}` : ""}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {/* GPU Fans */}
             {gpu && gpu.fans.length > 0 && (
@@ -350,6 +492,70 @@ export function HardwareMonitoringTab() {
                 </div>
               ))}
             </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Live 60-Sample Trend Sparklines & Min/Max */}
+      <div className="bg-[#1a1d26] border border-[#262b38] rounded-2xl p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-2">
+            <Activity className="w-3.5 h-3.5 text-indigo-400" />
+            Live History (Last {MAX_HISTORY} Samples)
+          </h3>
+          <button
+            type="button"
+            onClick={() => setHistory(EMPTY_HISTORY)}
+            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#12141a] border border-[#262b38] text-[11px] text-slate-300 hover:text-white cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>Reset Min/Max</span>
+          </button>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-3 space-y-1.5">
+            <div className="flex justify-between">
+              <span className="text-slate-400">CPU Temp</span>
+              <span className="text-[11px] text-slate-300 tabular-nums">
+                {history.cpuTempStats
+                  ? `${formatTemp(history.cpuTempStats.min, tempUnit)} / ${formatTemp(history.cpuTempStats.max, tempUnit)}`
+                  : "--"}
+              </span>
+            </div>
+            <Sparkline values={history.cpuTemp} color="#e11d48" minBound={20} maxBound={95} />
+          </div>
+          <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-3 space-y-1.5">
+            <div className="flex justify-between">
+              <span className="text-slate-400">GPU Temp</span>
+              <span className="text-[11px] text-slate-300 tabular-nums">
+                {history.gpuTempStats
+                  ? `${formatTemp(history.gpuTempStats.min, tempUnit)} / ${formatTemp(history.gpuTempStats.max, tempUnit)}`
+                  : "--"}
+              </span>
+            </div>
+            <Sparkline values={history.gpuTemp} color="#6366f1" minBound={20} maxBound={90} />
+          </div>
+          <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-3 space-y-1.5">
+            <div className="flex justify-between">
+              <span className="text-slate-400">CPU Clock</span>
+              <span className="text-[11px] text-slate-300 tabular-nums">
+                {history.cpuFreqStats
+                  ? `${Math.round(history.cpuFreqStats.min)} / ${Math.round(history.cpuFreqStats.max)} MHz`
+                  : "--"}
+              </span>
+            </div>
+            <Sparkline values={history.cpuFreq} color="#10b981" minBound={1000} maxBound={5500} />
+          </div>
+          <div className="bg-[#12141a] border border-[#262b38] rounded-xl p-3 space-y-1.5">
+            <div className="flex justify-between">
+              <span className="text-slate-400">GPU Core</span>
+              <span className="text-[11px] text-slate-300 tabular-nums">
+                {history.gpuClockStats
+                  ? `${Math.round(history.gpuClockStats.min)} / ${Math.round(history.gpuClockStats.max)} MHz`
+                  : "--"}
+              </span>
+            </div>
+            <Sparkline values={history.gpuClock} color="#f59e0b" minBound={0} maxBound={2500} />
           </div>
         </div>
       </div>
